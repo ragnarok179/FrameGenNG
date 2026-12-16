@@ -24,6 +24,8 @@ In **Options → Graphics**, select **DLSS** or **XeSS**. **Restart BeamNG when 
 
 BeamNG's FPS counter shows the base frame rate. On NVIDIA GPUs, press **Alt+R** to check displayed FPS and GPU usage in the NVIDIA App overlay. For steadier performance, cap your base FPS to keep GPU usage around 80–90%.
 
+I still recommend a baseline of at least 30 fps while playing. The higher your base frame rate, the better the quality of the frame generation will be. If you are using a steering wheel, it is preferable to have at least 60 fps (as recommended by BeamNG), because the game does not calculate force feedback based on the generated frames—only on the base frames.
+
 ## Quick installation
 
 1. Close BeamNG.drive.
@@ -45,9 +47,11 @@ Close BeamNG and select **Uninstall → Uninstall** in the manager. After remova
 
 The manager backs up existing user overrides and creates restore points before major changes. Use **Restore Points** to create a backup or restore a compatible version. Keep `FrameGenNG\backups` in your BeamNG user folder until removal is complete.
 
-## Diagnostics
+## Diagnostics and repairs
 
-Open **Diagnostics** to check your installation. For a detailed report, enable advanced logging, reproduce the issue, close BeamNG and select **Export diagnostic bundle**. Review the ZIP in `FrameGenNG\diagnostics\exports` before sharing it, as logs may contain local paths.
+In the event of an issue, the best course of action is to send me the advanced diagnostic report. **If the problem persists, uninstall the mod using its manager** to restore the game files to their original state.
+
+Open **Diagnostics** to check your installation, enable advanced logging, reproduce the issue, close BeamNG and select **Export diagnostic bundle**. Review the ZIP in `FrameGenNG\diagnostics\exports` before sharing it, as logs may contain local paths.
 
 ## After a BeamNG update
 
@@ -57,7 +61,9 @@ Close the game and select **Uninstall → Reinstall after BeamNG update**. This 
 
 The manager checks for stable releases when it opens. Select **Update to v…** to download, verify and install the update automatically. Open **Details** to see progress.
 
-If updating fails, select **Uninstall → Uninstall**, replace the `FrameGenNG` folder with the [latest release](https://github.com/ragnarok179/FrameGenNG/releases/latest) and select **Install**.
+If BeamNG runs into issues later on, or if frame generation stops working, it is highly likely that you will need to wait for an update to the mod. You could also try performing a fresh installation from the GitHub repository.
+
+If updating fails, select **Uninstall → Uninstall**.
 
 ## License and credits
 
