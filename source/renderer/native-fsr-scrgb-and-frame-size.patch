@@ -1,0 +1,28 @@
+diff --git a/FrameGenNGEngine/misc/BeamNGHdrBridge.h b/FrameGenNGEngine/misc/BeamNGHdrBridge.h
+--- a/FrameGenNGEngine/misc/BeamNGHdrBridge.h
++++ b/FrameGenNGEngine/misc/BeamNGHdrBridge.h
+@@ -16,5 +16,9 @@
+ inline bool IsEnabled()
+ {
++    // FidelityFX presents FP16 scRGB directly. Keep the conversion for the other DX12 paths.
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG)
++        return false;
++
+     const auto* config = Config::Instance();
+     return config->ForceHDR.value_or_default() && config->UseHDR10.value_or_default();
+ }
+diff --git a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp
+--- a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp
++++ b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp
+@@ -598,9 +598,8 @@
+                 return false;
+             }
+ 
+-            if (state.currentFeature && state.activeFgInput == FGInput::Upscaler)
+-                dfgPrepare.renderSize = { state.currentFeature->RenderWidth(), state.currentFeature->RenderHeight() };
+-            else if (depth)
++            // Match the render size to the depth and motion vectors captured for this frame.
++            if (depth->width > 0 && depth->height > 0)
+                 dfgPrepare.renderSize = { static_cast<uint32_t>(depth->width), depth->height };
+             else
+                 dfgPrepare.renderSize = { dfgPrepare.depth.description.width, dfgPrepare.depth.description.height };

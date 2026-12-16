@@ -1,73 +1,58 @@
 # FrameGenNG
 
-Frame Generation integrated into the BeamNG.drive graphics settings.
+FrameGenNG adds Frame Generation to **Options → Graphics** in BeamNG.drive. It uses the upscaler you select in the game and supports SDR and HDR on DirectX 12.
 
-FrameGenNG uses BeamNG's native DLSS input in DirectX 12 and adds adjustable Frame Generation directly below the game's DLSS options. The project targets NVIDIA RTX GPUs using the Turing, Ampere, Ada, and Blackwell architectures:
+| BeamNG upscaler | Frame Generation | Multiplier | Hardware |
+| --- | --- | --- | --- |
+| DLSS | NVIDIA DLSS-G | 2×, 3×, 4× | GeForce RTX 20–50 series and corresponding professional RTX models |
+| XeSS | Intel XeSS-FG | 2× | GPUs and drivers that support XeSS-FG |
 
-- RTX 20 and RTX 30: compatibility path powered by `dlssg_for_sm86`;
-- RTX 40 and RTX 50: native DLSS-G path through the FrameGenNG integration layer;
-- professional Quadro RTX, RTX A, RTX Ada, and RTX PRO Blackwell models: the matching architecture path;
-- future RTX generations: a compatibility goal after validation, not a current guarantee.
-
-> **Current validation:** FrameGenNG has been validated on BeamNG.drive 0.40.3.0 with an RTX 3060 Laptop GPU. RTX 20, 40, and 50 GPUs still require testing before compatibility can be guaranteed.
+RTX 20 and 30 series use a compatibility layer. Start with **2×**, especially on RTX 40 series, where higher multipliers may cause uneven frame pacing. XeSS upscaling alone does not guarantee XeSS-FG support.
 
 ## Requirements
 
-- Windows 10 version 2004 (build 19041) or newer, or Windows 11, 64-bit
+- Windows 10 version 2004 or later, or Windows 11 (64-bit)
 - BeamNG.drive running in DirectX 12
-- DLSS enabled in BeamNG
-- Hardware-accelerated GPU scheduling enabled in Windows
-- An up-to-date NVIDIA driver; R580 or newer is recommended for the RTX 20/30 compatibility path
-- Enough free VRAM for Frame Generation
+- An up-to-date GPU driver and enough free VRAM
+- Hardware-accelerated GPU scheduling enabled for DLSS-G
 
 ## Using Frame Generation
 
-Frame Generation creates additional images between the frames rendered by the game. For example, 60 base FPS at 2× can produce up to 120 displayed FPS, while 30 base FPS at 3× can produce up to 90 displayed FPS.
+Frame Generation inserts images between frames rendered by the game. With 2×, 60 FPS can reach 120 displayed FPS. With 3×, 30 FPS can reach 90. A low base rate still feels sluggish, even at 4×.
 
-The multiplier does not replace a good base frame rate. A game running at 5 base FPS will not feel smooth simply because 4× reports up to 20 displayed FPS. Low base FPS can still cause high latency and visible interpolation artifacts, so 2× remains the recommended setting.
+In **Options → Graphics**, select **DLSS** or **XeSS**. **Restart BeamNG when switching between them.** Enable **Frame Generation** below the upscaling settings. It starts disabled on a fresh install and remembers your choice between launches.
 
-BeamNG's FPS counter only reports the base frames rendered by the game. Press **Alt+R** to open the NVIDIA App performance overlay and see the displayed frame rate including generated frames.
-
-For more stable results, limit the base frame rate instead of leaving it unlimited. Adjust the limit or graphics settings so normal GPU usage stays around 80–90% in the NVIDIA overlay (alt+r). This leaves some performance headroom for demanding scenes and helps keep the frame rate consistent.
+BeamNG's FPS counter shows the base frame rate. On NVIDIA GPUs, press **Alt+R** to check displayed FPS and GPU usage in the NVIDIA App overlay. For steadier performance, cap your base FPS to keep GPU usage around 80–90%.
 
 ## Quick installation
 
-1. Close BeamNG.drive.
-2. Extract the `FrameGenNG` folder directly into the BeamNG root folder. (You can find it through Steam: Library → Right-click BeamNG.drive → Manage → Browse local files.)
-3. Open `FrameGenNG Manager.vbs`.
-4. Select **Install**.
-5. Start BeamNG in DirectX 12, enable DLSS, then configure Frame Generation below the DLSS settings.
-6. To configure it, open **Options → Graphics** in BeamNG, enable **DLSS**, then use the Frame Generation controls displayed directly below the DLSS settings.
+1. Close BeamNG and download the **FrameGenNG ZIP** from the [latest release](https://github.com/ragnarok179/FrameGenNG/releases/latest).
+2. In your Steam Library, right-click **BeamNG.drive → Manage → Browse local files**.
+3. Extract the `FrameGenNG` folder directly into that folder, next to `Bin64`.
+4. Open `FrameGenNG Manager.vbs` and select **Install**.
+5. Launch BeamNG in **DirectX 12** and enable Frame Generation in the graphics settings.
 
-BeamNG will warn about `dxgi.dll` and, on RTX 20/30, `d3d12.dll`. This is expected: these proxy libraries load the FrameGenNG graphics layer. Select **Cancel** in that warning if you do not want BeamNG to show it again.
-
-Other graphics injectors or wrappers that install their own `dxgi.dll` or `d3d12.dll` next to the BeamNG executable may conflict with FrameGenNG. Remove or disable the other injector before installing FrameGenNG.
-
-The Steam Overlay remains available for Steam Input and Steam Controller support. Other known third-party overlays stay blocked by the Frame Generation renderer for stability.
+BeamNG may warn about `dxgi.dll` or `d3d12.dll`. FrameGenNG uses these files to load its graphics components. Other mods using the same filenames can conflict. Steam Overlay remains available for Steam Input.
 
 ## Safe removal and recovery
 
-The manager keeps BeamNG's installed files untouched. The HDR and interface integrations are installed as user-folder overrides. **Uninstall** removes FrameGenNG and restores pre-existing user overrides without touching unrelated changes. **Reinstall after game update** removes the old integration and rebuilds it from the current BeamNG files while preserving the selected Frame Generation state and multiplier.
+Close BeamNG and select **Uninstall → Uninstall** in the manager. After removal succeeds, you can delete the `FrameGenNG` folder from the game directory. Leaving it there is harmless.
 
-To remove FrameGenNG completely, close BeamNG, open the manager, and select **Uninstall**. After the manager confirms that removal completed successfully, manually delete the `FrameGenNG` package folder from the BeamNG root folder. Leaving this package folder in place does not affect BeamNG; it only keeps the manager and installation files available.
-
-Automatic restore points are created before important operations. Open **Restore Points** to create a manual point or return to an earlier compatible FrameGenNG state. Backups are stored under `FrameGenNG\backups` in the BeamNG user folder; do not delete them manually before uninstalling.
+The manager backs up existing user overrides and creates restore points before major changes. Use **Restore Points** to create a backup or restore a compatible version. Keep `FrameGenNG\backups` in your BeamNG user folder until removal is complete.
 
 ## Diagnostics
 
-Open **Diagnostics** to check the installation. Advanced logging is optional and disabled by default. **Export diagnostic bundle** creates a support ZIP under `FrameGenNG\diagnostics\exports` in the BeamNG user folder; review it before sharing because logs can contain local paths.
+Open **Diagnostics** to check your installation. For a detailed report, enable advanced logging, reproduce the issue, close BeamNG and select **Export diagnostic bundle**. Review the ZIP in `FrameGenNG\diagnostics\exports` before sharing it, as logs may contain local paths.
 
 ## After a BeamNG update
 
-After every BeamNG update, close the game, open FrameGenNG Manager, and select **Reinstall after game update** before starting BeamNG again. FrameGenNG does not try to detect game updates automatically. It removes its previous integration, validates the current game files, creates a new baseline, and stops with FrameGenNG uninstalled if the updated files are not supported.
+Close the game and select **Uninstall → Reinstall after BeamNG update**. This rebuilds the interface and HDR integration from the updated game files while keeping your Frame Generation settings.
 
 ## Automatic updates
 
-The manager checks official stable GitHub Releases when it opens. Select **Update to v…** to download, verify, and install an available update. Settings and the previous working package are preserved so the updater can roll back automatically if installation fails. Drafts and prereleases are ignored.
+The manager checks for stable releases when it opens. Select **Update to v…** to download, verify and install the update automatically. Open **Details** to see progress.
 
-If an automatic update does not complete correctly, open the manager and select **Uninstall**. Then download the latest release from the [FrameGenNG releases page](https://github.com/ragnarok179/FrameGenNG/releases/latest), replace the old `FrameGenNG` package folder, and install the new version manually.
-
-Expand **Details** inside the manager to inspect operation and update messages.
+If updating fails, select **Uninstall → Uninstall**, replace the `FrameGenNG` folder with the [latest release](https://github.com/ragnarok179/FrameGenNG/releases/latest) and select **Install**.
 
 ## License and credits
 

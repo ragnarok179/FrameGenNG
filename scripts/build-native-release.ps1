@@ -24,6 +24,8 @@ $script:PatchPaths = @(
     Join-Path $script:RendererRoot 'native-ffx-passthrough.patch'
     Join-Path $script:RendererRoot 'native-ffx-provider-query.patch'
     Join-Path $script:RendererRoot 'native-upscaler-timing-guard.patch'
+    Join-Path $script:RendererRoot 'native-fsr-scrgb-and-frame-size.patch'
+    Join-Path $script:RendererRoot 'beamng-041.patch'
 )
 $script:ResourceTemplatePath = Join-Path $script:RendererRoot 'FrameGenNG.rc'
 

@@ -493,9 +493,12 @@ function Get-DirectoryFileRecords {
 
     $root = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
     return @(Get-ChildItem -LiteralPath $root -Recurse -File -Force | Sort-Object FullName | ForEach-Object {
-        [pscustomobject][ordered]@{
-            relativePath = $_.FullName.Substring($root.Length).TrimStart('\').Replace('\', '/')
-            sha256 = Get-FileSha256 -Path $_.FullName
+        $relativePath = $_.FullName.Substring($root.Length).TrimStart('\').Replace('\', '/')
+        if (-not (Test-MutableRuntimeFile -RelativePath $relativePath)) {
+            [pscustomobject][ordered]@{
+                relativePath = $relativePath
+                sha256 = Get-FileSha256 -Path $_.FullName
+            }
         }
     })
 }
@@ -932,8 +935,8 @@ function Get-ConditionsPatch {
       const isVulkan = String(SysInfo.videoAdapter.value || "").toLowerCase() === "vulkan"
       const supportsDlssFrameGeneration = $supportsDlssFrameGeneration
       const supportedUpscalers = isVulkan
-        ? ["fsr3", "fsr4"]
-        : ["fsr3", "fsr4", "xess", ...(supportsDlssFrameGeneration ? ["dlss"] : [])]
+        ? []
+        : ["xess", ...(supportsDlssFrameGeneration ? ["dlss"] : [])]
       return supportedUpscalers.includes(values.GraphicAntialiasType)
     },
     FrameGenNGMultiFrameUpscalerSelected(values) {
@@ -943,8 +946,8 @@ function Get-ConditionsPatch {
     FrameGenNGFixedMultiplierUpscalerSelected(values) {
       const isVulkan = String(SysInfo.videoAdapter.value || "").toLowerCase() === "vulkan"
       const supportedUpscalers = isVulkan
-        ? ["fsr3", "fsr4"]
-        : ["fsr3", "fsr4", "xess"]
+        ? []
+        : ["xess"]
       return supportedUpscalers.includes(values.GraphicAntialiasType)
     },
 "@
@@ -955,6 +958,7 @@ function Get-HdrEncoderPatch {
     param([Parameter(Mandatory)][string]$SourcePath)
 
     $source = [System.IO.File]::ReadAllText($SourcePath)
+
     $originalScRgbConstant = 'static const uint OutputMode_scRGB = 1;'
     $originalHdr10Constant = 'static const uint OutputMode_HDR10 = 2;'
     $hdr10Comparison = 'outputMode == OutputMode_HDR10'

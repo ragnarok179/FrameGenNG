@@ -336,6 +336,13 @@ function Export-FrameGenNGDiagnosticBundle {
         foreach ($file in @(Get-FrameGenNGNativeDiagnosticLogs -GameRoot $GameRoot)) {
             Copy-DiagnosticTextTail -Source $file.FullName -Destination (Join-Path $nativeLogsRoot $file.Name) | Out-Null
         }
+        if ($report.advancedDiagnostics) {
+            $capturePath = Join-Path $GameRoot 'Bin64\FrameGenNG\logs\fsr-capture.bin'
+            $capture = Get-Item -LiteralPath $capturePath -ErrorAction SilentlyContinue
+            if ($null -ne $capture -and $capture.Length -gt 0 -and $capture.Length -le 193MB) {
+                Copy-Item -LiteralPath $capture.FullName -Destination $nativeLogsRoot
+            }
+        }
         $managerLogsRoot = Join-Path $diagnosticRoot 'manager-logs'
         if (Test-Path -LiteralPath $managerLogsRoot -PathType Container) {
             $destination = Join-Path $stageRoot 'manager-logs'; New-Item -ItemType Directory -Path $destination -Force | Out-Null

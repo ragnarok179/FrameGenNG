@@ -1,0 +1,1370 @@
+diff --git a/FrameGenNGEngine/framegen/ffx/FsrCapture_Dx12.h b/FrameGenNGEngine/framegen/ffx/FsrCapture_Dx12.h
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/framegen/ffx/FsrCapture_Dx12.h
+@@ -0,0 +1,320 @@
++#pragma once
++
++#include <array>
++#include <fstream>
++#include <wrl/client.h>
++#include <d3dx/d3dx12.h>
++
++namespace FsrCaptureDx12
++{
++using Microsoft::WRL::ComPtr;
++
++struct Texture
++{
++    const char* name = nullptr;
++    ID3D12Resource* source = nullptr;
++    ComPtr<ID3D12Resource> retainedSource;
++    ComPtr<ID3D12Resource> readback;
++    D3D12_RESOURCE_STATES state {};
++    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout {};
++    DXGI_FORMAT format {};
++    UINT rows = 0;
++    UINT64 rowBytes = 0;
++    UINT64 bytes = 0;
++};
++
++struct Frame
++{
++    UINT64 id = 0;
++    std::string metadata;
++    std::array<Texture, 3> textures;
++};
++
++class Capture
++{
++  public:
++    static constexpr UINT64 MaxFrameBytes = 64ull * 1024 * 1024;
++
++    void Poll(ID3D12CommandQueue* queue)
++    {
++        if (!_fence || (_submitted != _frames.size() && !_finished))
++            return;
++
++        if (_generated.readback && !_outputFenceQueued && !_finished)
++        {
++            if (queue != _queue || FAILED(queue->Signal(_fence.Get(), _submitted + 1)))
++            {
++                Abort("could not synchronize the interpolation output");
++                return;
++            }
++            _outputFenceQueued = true;
++        }
++
++        const auto completed = _fence->GetCompletedValue();
++        if (completed == UINT64_MAX)
++        {
++            if (!_finished)
++                Abort("GPU device lost");
++            Retire();
++            return;
++        }
++        if (completed < _submitted + (_generated.readback ? 1 : 0))
++            return;
++        if (_finished)
++        {
++            Retire();
++            return;
++        }
++
++        _finished = true;
++        try
++        {
++            Save();
++        }
++        catch (const std::exception& error)
++        {
++            LOG_WARN("FSR capture could not be saved: {}", error.what());
++        }
++        Retire();
++    }
++
++    void RecordGenerated(ID3D12Device* device, ID3D12GraphicsCommandList* list, UINT64 frameId,
++                         ID3D12Resource* output, D3D12_RESOURCE_STATES state, bool beforeRepair = false)
++    {
++        auto& destination = beforeRepair ? _unfiltered : _generated;
++        if (_finished || _submitted != _frames.size() || _frames.back().id != frameId || destination.readback)
++            return;
++
++        UINT64 remaining = MaxFrameBytes;
++        Texture texture;
++        if (!Allocate(device, texture, beforeRepair ? "unfiltered" : "generated", output, state, remaining))
++        {
++            LOG_WARN("FSR capture could not allocate the generated texture readback");
++            return;
++        }
++
++        texture.retainedSource = output;
++        RecordCopy(list, texture);
++        destination = std::move(texture);
++    }
++
++    bool WantsFrame()
++    {
++        if (!spdlog::default_logger()->should_log(spdlog::level::debug))
++            return false;
++        if (_submitted == 1 && !_finished)
++            return true;
++        if (_fence || (_submitted != 0 && !_finished))
++            return false;
++        const auto now = GetTickCount64();
++        if (now >= _nextRequestCheck)
++        {
++            _nextRequestCheck = now + 250;
++            static const auto request = Util::ExePath().parent_path() / L"FrameGenNG" / L"logs" / L"fsr-capture.request";
++            if (DeleteFileW(request.c_str()))
++            {
++                _finished = false;
++                _submitted = 0;
++                _outputFenceQueued = false;
++                return true;
++            }
++        }
++        if (_finished)
++            return false;
++        DWORD foregroundProcess = 0;
++        GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
++        return foregroundProcess == GetCurrentProcessId() &&
++               (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
++               (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 &&
++               (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
++    }
++
++    bool Record(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list,
++                IDXGISwapChain* swapchain,
++                const ffxDispatchDescFrameGenerationPrepare& input, D3D12_RESOURCE_STATES motionState,
++                D3D12_RESOURCE_STATES depthState, ID3D12Resource* hudless, D3D12_RESOURCE_STATES hudlessState)
++    {
++        if (_submitted != 0 && input.frameID != _frames[0].id + 1)
++            return Abort("the next frame was not consecutive");
++        if (_submitted != 0 && (queue != _queue || swapchain != _swapchain))
++            return Abort("the render queue or swapchain changed between the two frames");
++
++        if (!_fence && FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&_fence))))
++            return Abort("could not create completion fence");
++
++        ComPtr<IDXGISwapChain3> swapchain3;
++        ComPtr<ID3D12Resource> color;
++        if (hudless == nullptr &&
++            (swapchain == nullptr || FAILED(swapchain->QueryInterface(IID_PPV_ARGS(&swapchain3))) ||
++             FAILED(swapchain3->GetBuffer(swapchain3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&color)))))
++            return Abort("could not get the current color buffer");
++
++        Frame frame;
++        frame.id = input.frameID;
++        frame.metadata = std::format(
++            "frame={} render={}x{} mv_scale=({}, {}) jitter=({}, {}) camera=({}, {}, {}) dt_ms={}",
++            input.frameID, input.renderSize.width, input.renderSize.height,
++            input.motionVectorScale.x, input.motionVectorScale.y, input.jitterOffset.x, input.jitterOffset.y,
++            input.cameraNear, input.cameraFar, input.cameraFovAngleVertical, input.frameTimeDelta);
++        UINT64 remaining = MaxFrameBytes;
++        if (!Allocate(device, frame.textures[0], hudless ? "hudless" : "color", hudless ? hudless : color.Get(),
++                      hudless ? hudlessState : D3D12_RESOURCE_STATE_PRESENT, remaining) ||
++            !Allocate(device, frame.textures[1], "motion", static_cast<ID3D12Resource*>(input.motionVectors.resource),
++                      motionState, remaining) ||
++            !Allocate(device, frame.textures[2], "depth", static_cast<ID3D12Resource*>(input.depth.resource),
++                      depthState, remaining))
++            return Abort("unsupported texture or readback allocation failed");
++
++        // The swapchain owns its backbuffer and drains its queue before resizing it.
++        // Retain the intermediate input textures until the capture fence completes.
++        if (hudless != nullptr)
++            frame.textures[0].retainedSource = hudless;
++        frame.textures[1].retainedSource = frame.textures[1].source;
++        frame.textures[2].retainedSource = frame.textures[2].source;
++        for (const auto& texture : frame.textures)
++            RecordCopy(list, texture);
++
++        _frames[_submitted] = std::move(frame);
++        _queue = queue;
++        _swapchain = swapchain;
++        return true;
++    }
++
++    void Submitted(ID3D12CommandQueue* queue)
++    {
++        if (FAILED(queue->Signal(_fence.Get(), ++_submitted)))
++            Abort("could not signal completion fence");
++    }
++
++    bool Abort(const char* reason)
++    {
++        _finished = true;
++        LOG_WARN("FSR capture aborted: {}", reason);
++        return false;
++    }
++
++  private:
++    void Retire()
++    {
++        _frames = {};
++        _unfiltered = {};
++        _generated = {};
++        _fence.Reset();
++    }
++
++    static bool Allocate(ID3D12Device* device, Texture& texture, const char* name, ID3D12Resource* resource,
++                         D3D12_RESOURCE_STATES state, UINT64& remaining)
++    {
++        if (resource == nullptr)
++            return false;
++        const auto description = resource->GetDesc();
++        if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || description.SampleDesc.Count != 1)
++            return false;
++
++        texture.name = name;
++        texture.source = resource;
++        texture.state = state;
++        texture.format = description.Format;
++        device->GetCopyableFootprints(&description, 0, 1, 0, &texture.layout, &texture.rows, &texture.rowBytes,
++                                      &texture.bytes);
++        if (texture.bytes == 0 || texture.bytes > remaining || texture.rows == 0 || texture.rowBytes == 0)
++            return false;
++
++        remaining -= texture.bytes;
++        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
++        const auto buffer = CD3DX12_RESOURCE_DESC::Buffer(texture.bytes);
++        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
++                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture.readback)));
++    }
++
++    static void RecordCopy(ID3D12GraphicsCommandList* list, const Texture& texture)
++    {
++        const bool transition = (texture.state & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
++        if (transition)
++        {
++            const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(texture.source, texture.state,
++                                                                      D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
++            list->ResourceBarrier(1, &barrier);
++        }
++        const auto from = CD3DX12_TEXTURE_COPY_LOCATION(texture.source, 0);
++        const auto to = CD3DX12_TEXTURE_COPY_LOCATION(texture.readback.Get(), texture.layout);
++        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
++        if (transition)
++        {
++            const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(texture.source,
++                D3D12_RESOURCE_STATE_COPY_SOURCE, texture.state, 0);
++            list->ResourceBarrier(1, &barrier);
++        }
++    }
++
++    static bool WriteTexture(std::ofstream& file, UINT64 frame, const Texture& texture)
++    {
++        const auto& footprint = texture.layout.Footprint;
++        void* mapped = nullptr;
++        const D3D12_RANGE readRange { 0, static_cast<SIZE_T>(texture.bytes) };
++        if (FAILED(texture.readback->Map(0, &readRange, &mapped)) || mapped == nullptr)
++            return false;
++
++        file << frame << ' ' << texture.name << ' ' << texture.format << ' ' << footprint.Format << ' '
++             << footprint.Width << ' ' << footprint.Height << ' ' << texture.rows << ' ' << texture.rowBytes << '\n';
++        const auto* row = static_cast<const char*>(mapped) + texture.layout.Offset;
++        for (UINT y = 0; y < texture.rows && file; ++y)
++            file.write(row + static_cast<size_t>(y) * footprint.RowPitch, static_cast<std::streamsize>(texture.rowBytes));
++        const D3D12_RANGE noWrites { 0, 0 };
++        texture.readback->Unmap(0, &noWrites);
++        return static_cast<bool>(file);
++    }
++
++    void Save()
++    {
++        const auto directory = Util::ExePath().parent_path() / L"FrameGenNG" / L"logs";
++        std::filesystem::create_directories(directory);
++        const auto path = directory / L"fsr-capture.bin";
++        const auto temporary = directory / L"fsr-capture.partial";
++        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
++        file << "FrameGenNG FSR DX12 capture 2\n";
++        for (const auto& frame : _frames)
++        {
++            file << frame.metadata << '\n';
++            for (const auto& texture : frame.textures)
++            {
++                if (!WriteTexture(file, frame.id, texture))
++                {
++                    file.close();
++                    std::filesystem::remove(temporary);
++                    Abort("could not write texture data");
++                    return;
++                }
++            }
++        }
++        if ((_unfiltered.readback && !WriteTexture(file, _frames.back().id, _unfiltered)) ||
++            (_generated.readback && !WriteTexture(file, _frames.back().id, _generated)))
++        {
++            file.close();
++            std::filesystem::remove(temporary);
++            Abort("could not write the generated frame");
++            return;
++        }
++        file.close();
++        if (!file || !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
++        {
++            std::filesystem::remove(temporary);
++            Abort("could not finalize the capture file");
++            return;
++        }
++        LOG_INFO("FSR capture saved for frames {} and {} (generated output: {}).",
++                 _frames[0].id, _frames[1].id, static_cast<bool>(_generated.readback));
++    }
++
++    ComPtr<ID3D12Fence> _fence;
++    std::array<Frame, 2> _frames;
++    Texture _generated;
++    Texture _unfiltered;
++    ULONGLONG _nextRequestCheck = 0;
++    ID3D12CommandQueue* _queue = nullptr;
++    IDXGISwapChain* _swapchain = nullptr;
++    unsigned _submitted = 0;
++    bool _finished = false;
++    bool _outputFenceQueued = false;
++};
++}
+diff --git a/FrameGenNGEngine/framegen/ffx/FsrDisocclusion.h b/FrameGenNGEngine/framegen/ffx/FsrDisocclusion.h
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/framegen/ffx/FsrDisocclusion.h
+@@ -0,0 +1,435 @@
++#pragma once
++
++#include <shaders/Shader_Dx12.h>
++#include <wrl/client.h>
++
++namespace FsrDisocclusion
++{
++inline constexpr char Shader[] = R"hlsl(
++Texture2D<float4> Color : register(t0);
++Texture2D<float2> Motion : register(t1);
++Texture2D<float> PreviousDepth : register(t2);
++Texture2D<float> CurrentDepth : register(t3);
++Texture2D<float4> PreviousColor : register(t4);
++RWTexture2D<float4> Generated : register(u0);
++cbuffer Dimensions : register(b0)
++{
++    uint2 DisplaySize;
++    uint2 RenderSize;
++    float2 MotionToDisplayPixels;
++};
++
++int2 RenderPixel(float2 p)
++{
++    return clamp(int2((p + 0.5) * float2(RenderSize) / float2(DisplaySize)), 0, int2(RenderSize) - 1);
++}
++
++bool Inside(float2 p) { return all(isfinite(p)) && all(p >= 0.0) && all(p < float2(DisplaySize) - 1.0); }
++float Peak(float3 c) { return max(c.r, max(c.g, c.b)); }
++
++float3 Bilinear(Texture2D<float4> image, float2 p)
++{
++    int2 base = int2(p);
++    float2 f = frac(p);
++    float3 upper = lerp(image.Load(int3(base, 0)).rgb, image.Load(int3(base + int2(1,0), 0)).rgb, f.x);
++    float3 lower = lerp(image.Load(int3(base + int2(0,1), 0)).rgb, image.Load(int3(base + 1, 0)).rgb, f.x);
++    return lerp(upper, lower, f.y);
++}
++
++bool EndpointsAgree(int2 p, float tolerance)
++{
++    p = clamp(p, 0, int2(DisplaySize) - 1);
++    float3 a = Color.Load(int3(p, 0)).rgb, b = PreviousColor.Load(int3(p, 0)).rgb;
++    return Peak(abs(a - b) / max(0.035, max(abs(a), abs(b)))) < tolerance;
++}
++
++[numthreads(8, 8, 1)]
++void CSMain(uint3 id : SV_DispatchThreadID)
++{
++    if (any(id.xy >= DisplaySize))
++        return;
++    int2 xy = int2(id.xy);
++    float3 current = Color.Load(int3(xy, 0)).rgb;
++    float3 previous = PreviousColor.Load(int3(xy, 0)).rgb;
++    float3 scale = max(0.035, max(abs(current), abs(previous)));
++    if (Peak(abs(current - previous) / scale) >= 0.5)
++        return;
++    float4 generated = Generated[xy];
++    float3 margin = 0.002 + 0.012 * max(abs(current), abs(previous));
++    float3 bounded = clamp(generated.rgb, min(current, previous) - margin, max(current, previous) + margin);
++    if (!all(isfinite(bounded)) || all(bounded == generated.rgb))
++        return;
++
++    float2 p = float2(xy);
++    int2 center = RenderPixel(p);
++    float z = CurrentDepth.Load(int3(center, 0));
++    float prevZ = PreviousDepth.Load(int3(center, 0));
++    float2 mv = Motion.Load(int3(center, 0)) * MotionToDisplayPixels;
++    float speed = length(mv);
++    if (z <= 0.0 || abs(prevZ - z) >= 0.07 * z || !all(isfinite(mv)) || speed <= 3.0)
++        return;
++
++    uint support = uint(EndpointsAgree(xy + int2(-2,0), 0.38))
++                 + uint(EndpointsAgree(xy + int2( 2,0), 0.38))
++                 + uint(EndpointsAgree(xy + int2(0,-2), 0.38))
++                 + uint(EndpointsAgree(xy + int2(0, 2), 0.38));
++    if (support < 3)
++        return;
++
++    // Accurate midpoint reprojection wins over stationary-screen evidence. This
++    // matters on patterned roads where an authentic stripe can cross between frames.
++    float2 ac = p - 0.5 * mv, ap = p + 0.5 * mv;
++    if ((Inside(ac) && Peak(abs(Bilinear(Color, ac) - generated.rgb) / scale) < 0.004) ||
++        (Inside(ap) && Peak(abs(Bilinear(PreviousColor, ap) - generated.rgb) / scale) < 0.004))
++        return;
++    float2 cp = p - 0.5 * Motion.Load(int3(RenderPixel(ac), 0)) * MotionToDisplayPixels;
++    float2 op = cp + Motion.Load(int3(RenderPixel(cp), 0)) * MotionToDisplayPixels;
++    if (Inside(cp) && Inside(op))
++    {
++        float3 a = Bilinear(Color, cp), b = Bilinear(PreviousColor, op);
++        if (Peak(abs(a - b) / scale) < 0.30 && Peak(abs((a + b) * 0.5 - generated.rgb) / scale) < 0.15)
++            return;
++    }
++
++    // A planar background in reversed depth has approximately zero second
++    // difference. Search around the predicted footprint for a stable depth edge.
++    // Reject a genuinely crossing foreground whose own vector reaches this pixel.
++    bool foundBoundary = false;
++    bool fast = speed > 0.025 * min(DisplaySize.x, DisplaySize.y);
++    const float radii[4] = { 0.25, 0.5, 1.0, 1.5 };
++    [loop] for (int r = 0; r < 4; ++r)
++    {
++        [unroll] for (int axis = 0; axis < 2; ++axis)
++        {
++            float2 offset = radii[r] * (axis == 0 ? mv : float2(-mv.y,mv.x));
++            [unroll] for (int side = 0; side < 2; ++side)
++            {
++                float2 a = p + (side == 0 ? offset : -offset);
++                float2 b = 2.0 * p - a;
++                int2 ai = RenderPixel(a);
++                float za = CurrentDepth.Load(int3(ai, 0));
++                float zaOld = PreviousDepth.Load(int3(ai, 0));
++                float zb = CurrentDepth.Load(int3(RenderPixel(b), 0));
++                float2 va = Motion.Load(int3(ai, 0)) * MotionToDisplayPixels;
++                if (za > 1.08*z && length(a + 0.5 * va - p) <= max(4.0, 0.05*speed))
++                {
++                    int2 pixel = clamp(int2(a+0.5), 0, int2(DisplaySize)-1);
++                    float3 cc = Color.Load(int3(pixel, 0)).rgb;
++                    if (Peak(abs(cc - generated.rgb) / max(0.05, max(abs(cc), abs(generated.rgb)))) < 0.18)
++                        return;
++                }
++                if (Inside(a) && Inside(b) && abs(za + zb - 2*z) > 0.035*z &&
++                    abs(za - zaOld) < 0.06 * zaOld && (fast || length(va) < max(3.0, 0.15*speed)))
++                    foundBoundary = true;
++            }
++        }
++    }
++    if (foundBoundary)
++        Generated[xy] = float4(bounded, generated.a);
++}
++
++)hlsl";
++
++using Microsoft::WRL::ComPtr;
++
++struct Texture
++{
++    ComPtr<ID3D12Resource> resource;
++    D3D12_RESOURCE_STATES state {};
++};
++
++class Pass : private Shader_Dx12
++{
++  public:
++    using Shader_Dx12::IsInit;
++
++    explicit Pass(ID3D12Device* device) : Shader_Dx12("FSR disocclusion repair", device)
++    {
++        D3D12_FEATURE_DATA_D3D12_OPTIONS3 options {};
++        _typedDepthViews = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options,
++                                                                sizeof(options))) &&
++                           options.CastingFullyTypedFormatSupported;
++        CD3DX12_DESCRIPTOR_RANGE ranges[2];
++        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0);
++        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
++        CD3DX12_ROOT_PARAMETER parameters[2];
++        parameters[0].InitAsDescriptorTable(2, ranges);
++        parameters[1].InitAsConstants(6, 0);
++        CD3DX12_ROOT_SIGNATURE_DESC signature;
++        signature.Init(2, parameters);
++        ComPtr<ID3DBlob> blob;
++        if (FAILED(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) ||
++            FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
++                                               IID_PPV_ARGS(&_rootSignature))))
++            return;
++
++        if (!CreatePipeline("CSMain", &_pipelineState))
++            return;
++        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&_fence))))
++            return;
++        D3D12_DESCRIPTOR_HEAP_DESC heap { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 6,
++                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
++        for (auto& slot : _slots)
++        {
++            if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&slot.heap))))
++                return;
++        }
++        _init = true;
++    }
++
++    ~Pass()
++    {
++        // The FSR swapchain owns submission; a deferred release also covers a pending callback.
++        for (auto& slot : _slots)
++        {
++            for (auto& input : slot.inputs)
++                ReleaseDeferred(input.resource);
++            ReleaseDeferred(slot.heap);
++            ReleaseDeferred(slot.history);
++        }
++        ReleaseDeferred(_history);
++        ReleaseDeferred(_timerQueries);
++        ReleaseDeferred(_timerReadback);
++        ReleaseDeferred(_fence);
++    }
++
++    void OnPresent(ID3D12CommandQueue* queue)
++    {
++        if (_pending == 0 || _pending == _signaled || _failed)
++            return;
++        if (FAILED(queue->Signal(_fence.Get(), _pending)))
++        {
++            _failed = true;
++            LOG_WARN("FSR disocclusion repair disabled after fence signal failure");
++            return;
++        }
++        _signaled = _pending;
++    }
++
++    const char* Dispatch(ID3D12GraphicsCommandList* list, const std::array<Texture, 4>& inputs,
++                  ID3D12Resource* output, UINT width, UINT height, UINT renderWidth, UINT renderHeight,
++                  float scaleX, float scaleY, UINT64 frameId, bool hudless, int transfer, ID3D12CommandQueue* queue)
++    {
++        if (!_init || _failed || _pending != _signaled || output == nullptr)
++            return "pipeline unavailable or previous dispatch awaiting submission";
++        const auto slotIndex = static_cast<UINT>(_pending % _slots.size());
++        auto& slot = _slots[slotIndex];
++        const auto completed = _fence->GetCompletedValue();
++        if (completed == UINT64_MAX || slot.fenceValue > completed)
++            return "GPU descriptor slot is still in use";
++        if (slot.timedFrame != 0)
++        {
++            const SIZE_T offset = slotIndex * 2 * sizeof(UINT64);
++            D3D12_RANGE read { offset, offset + 2 * sizeof(UINT64) };
++            const UINT64* times = nullptr;
++            void* data = nullptr;
++            if (SUCCEEDED(_timerReadback->Map(0, &read, &data)))
++            {
++                times = static_cast<const UINT64*>(data) + slotIndex * 2;
++                if (times[1] >= times[0])
++                    LOG_DEBUG("FSR vehicle pass GPU frame={} time_ms={:.3f}", slot.timedFrame,
++                              (times[1] - times[0]) * 1000.0 / _timestampFrequency);
++                D3D12_RANGE noWrites { 0, 0 };
++                _timerReadback->Unmap(0, &noWrites);
++            }
++            slot.timedFrame = 0;
++        }
++
++        const auto outDesc = output->GetDesc();
++        const auto colorDesc = inputs[0].resource->GetDesc();
++        const auto format = outDesc.Format;
++        const bool colorFormatSupported = format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
++            format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R10G10B10A2_UNORM;
++        if (!colorFormatSupported || colorDesc.Format != format ||
++            colorDesc.Width != width || colorDesc.Height != height || outDesc.Width != width ||
++            outDesc.Height != height || !(outDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
++            return "color/output format, dimensions or UAV flag differ from the supported path";
++        const auto canRead = [](const D3D12_RESOURCE_DESC& desc) {
++            return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 &&
++                   desc.SampleDesc.Count == 1 && !(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
++        };
++        if (!canRead(colorDesc) || colorDesc.MipLevels != 1)
++            return "color texture cannot be read as an SRV";
++        const auto motionDesc = inputs[1].resource->GetDesc();
++        if (!canRead(motionDesc) || motionDesc.Format != DXGI_FORMAT_R16G16_FLOAT ||
++            motionDesc.Width != renderWidth || motionDesc.Height != renderHeight)
++            return "motion texture incompatible with the active render area";
++        for (size_t i = 2; i < inputs.size(); ++i)
++        {
++            const auto depth = inputs[i].resource->GetDesc();
++            if (!canRead(depth) || depth.Width != renderWidth || depth.Height != renderHeight ||
++                (depth.Format != DXGI_FORMAT_R24G8_TYPELESS &&
++                 (depth.Format != DXGI_FORMAT_D24_UNORM_S8_UINT || !_typedDepthViews)))
++                return "depth texture incompatible with the active render area or SRV casting";
++        }
++        D3D12_FEATURE_DATA_FORMAT_SUPPORT support { format };
++        if (FAILED(_device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
++            !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) ||
++            !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
++            return "device cannot load/store this output format through a typed UAV";
++        if (inputs[2].resource.Get() == inputs[3].resource.Get() || output == inputs[0].resource.Get())
++            return "aliased depth history or output";
++        if (!EnsureHistory(width, height, format))
++            return "unable to allocate previous real color";
++        slot.history = _history;
++        const bool consecutive = _historyId != 0 && _historyId + 1 == frameId &&
++            _historyHudless == hudless && _historyTransfer == transfer;
++        _historyId = frameId;
++        _historyHudless = hudless;
++        _historyTransfer = transfer;
++        if (!consecutive)
++        {
++            SaveCurrentColor(list, inputs[0]);
++            slot.fenceValue = ++_pending;
++            return "seeding previous real color";
++        }
++
++        // The swapchain owns present color and synchronizes its lifetime on resize.
++        // Only retain the intermediate textures in the descriptor slot.
++        for (size_t i = 1; i < inputs.size(); ++i)
++            slot.inputs[i] = inputs[i];
++        auto cpu = slot.heap->GetCPUDescriptorHandleForHeapStart();
++        const auto stride = _device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++        const DXGI_FORMAT formats[] { format, motionDesc.Format, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
++                                     DXGI_FORMAT_R24_UNORM_X8_TYPELESS };
++        for (size_t i = 0; i < inputs.size(); ++i)
++        {
++            CreateShaderResourceView(_device, inputs[i].resource.Get(), cpu, formats[i], false);
++            cpu.ptr += stride;
++        }
++        CreateShaderResourceView(_device, _history.Get(), cpu, format, false);
++        cpu.ptr += stride;
++        CreateUnorderedAccessView(_device, output, cpu, 0, false);
++
++        const bool timePass = frameId % 120 == 0 && spdlog::default_logger()->should_log(spdlog::level::debug) &&
++            EnsureTimer(queue);
++        if (timePass)
++            list->EndQuery(_timerQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slotIndex * 2);
++        for (const auto& input : inputs)
++            Transition(list, input, false);
++        const auto uavBarrier = CD3DX12_RESOURCE_BARRIER::UAV(output);
++        list->ResourceBarrier(1, &uavBarrier);
++        ID3D12DescriptorHeap* heaps[] { slot.heap.Get() };
++        list->SetDescriptorHeaps(1, heaps);
++        list->SetComputeRootSignature(_rootSignature);
++        list->SetComputeRootDescriptorTable(0, slot.heap->GetGPUDescriptorHandleForHeapStart());
++        const struct { UINT width, height, renderWidth, renderHeight; float scaleX, scaleY; }
++            constants { width, height, renderWidth, renderHeight, scaleX, scaleY };
++        list->SetComputeRoot32BitConstants(1, 6, &constants, 0);
++        list->SetPipelineState(_pipelineState);
++        list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
++        list->ResourceBarrier(1, &uavBarrier);
++        for (const auto& input : inputs)
++            Transition(list, input, true);
++        SaveCurrentColor(list, inputs[0]);
++        if (timePass)
++        {
++            list->EndQuery(_timerQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slotIndex * 2 + 1);
++            list->ResolveQueryData(_timerQueries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slotIndex * 2, 2,
++                                   _timerReadback.Get(), slotIndex * 2 * sizeof(UINT64));
++            slot.timedFrame = frameId;
++        }
++        slot.fenceValue = ++_pending;
++        return nullptr;
++    }
++
++  private:
++    bool EnsureTimer(ID3D12CommandQueue* queue)
++    {
++        if (_timerQueries)
++            return true;
++        if (!queue || FAILED(queue->GetTimestampFrequency(&_timestampFrequency)) || !_timestampFrequency)
++            return false;
++        D3D12_QUERY_HEAP_DESC queryDesc { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, UINT(2 * _slots.size()), 0 };
++        ComPtr<ID3D12QueryHeap> queries;
++        if (FAILED(_device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries))))
++            return false;
++        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
++        const auto desc = CD3DX12_RESOURCE_DESC::Buffer(queryDesc.Count * sizeof(UINT64));
++        if (FAILED(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
++                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&_timerReadback))))
++            return false;
++        _timerQueries = std::move(queries);
++        return true;
++    }
++
++    bool EnsureHistory(UINT width, UINT height, DXGI_FORMAT format)
++    {
++        if (_history)
++        {
++            const auto desc = _history->GetDesc();
++            if (desc.Width == width && desc.Height == height && desc.Format == format)
++                return true;
++        }
++        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
++        const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, width, height, 1, 1);
++        ComPtr<ID3D12Resource> history;
++        if (FAILED(_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
++                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&history))))
++            return false;
++        _history = std::move(history);
++        _historyId = 0;
++        return true;
++    }
++
++    void SaveCurrentColor(ID3D12GraphicsCommandList* list, const Texture& color)
++    {
++        D3D12_RESOURCE_BARRIER barriers[2] {
++            CD3DX12_RESOURCE_BARRIER::Transition(_history.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                                                D3D12_RESOURCE_STATE_COPY_DEST),
++            CD3DX12_RESOURCE_BARRIER::Transition(color.resource.Get(), color.state, D3D12_RESOURCE_STATE_COPY_SOURCE)
++        };
++        const UINT count = (color.state & D3D12_RESOURCE_STATE_COPY_SOURCE) ? 1u : 2u;
++        list->ResourceBarrier(count, barriers);
++        list->CopyResource(_history.Get(), color.resource.Get());
++        for (UINT i = 0; i < count; ++i)
++            std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
++        list->ResourceBarrier(count, barriers);
++    }
++
++    bool CreatePipeline(const char* entry, ID3D12PipelineState** pipeline)
++    {
++        ComPtr<ID3DBlob> shader;
++        shader.Attach(CompileShader(Shader, entry, "cs_5_1"));
++        return shader && CreateComputeShader(_device, _rootSignature, pipeline, shader.Get(), {});
++    }
++
++    template <class T> static void ReleaseDeferred(ComPtr<T>& value)
++    {
++        auto* raw = value.Detach();
++        DeferredRelease::Release(raw);
++    }
++
++    static void Transition(ID3D12GraphicsCommandList* list, const Texture& input, bool restore)
++    {
++        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++        if ((input.state & read) != 0)
++            return;
++        const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(input.resource.Get(),
++            restore ? read : input.state, restore ? input.state : read);
++        list->ResourceBarrier(1, &barrier);
++    }
++
++    struct Slot
++    {
++        ComPtr<ID3D12DescriptorHeap> heap;
++        ComPtr<ID3D12Resource> history;
++        std::array<Texture, 4> inputs;
++        UINT64 fenceValue = 0;
++        UINT64 timedFrame = 0;
++    };
++    std::array<Slot, 4> _slots;
++    ComPtr<ID3D12Resource> _history;
++    ComPtr<ID3D12QueryHeap> _timerQueries;
++    ComPtr<ID3D12Resource> _timerReadback;
++    UINT64 _timestampFrequency = 0;
++    UINT64 _historyId = 0;
++    bool _historyHudless = false;
++    int _historyTransfer = 0;
++    ComPtr<ID3D12Fence> _fence;
++    UINT64 _pending = 0;
++    UINT64 _signaled = 0;
++    bool _failed = false;
++    bool _typedDepthViews = false;
++};
++}
+diff --git a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp
+--- a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp
++++ b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp
+@@ -12,8 +12,12 @@
+
+ #include <magic_enum.hpp>
+ #include <DirectXMath.h>
++#include "FsrCapture_Dx12.h"
++#include "FsrDisocclusion.h"
+
+ using namespace DirectX;
++
++static FsrCaptureDx12::Capture DiagnosticCapture;
+
+ #define FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION_MAJOR 3
+ #define FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION_MINOR 1
+@@ -386,6 +390,7 @@
+     uiDesc.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_REGISTERUIRESOURCE_DX12;
+     uiDesc.uiResource = FfxApiResource({});
+
++    D3D12_RESOURCE_STATES diagnosticHudlessState = D3D12_RESOURCE_STATE_COMMON;
+     {
+         auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
+
+@@ -394,6 +399,7 @@
+             LOG_TRACE("Using hudless: {:X}", (size_t) hudless->GetResource());
+
+             fgConfig.HUDLessColor = ffxApiGetResourceDX12(hudless->GetResource(), GetFfxApiState(hudless->state));
++            diagnosticHudlessState = hudless->state;
+
+             // Because of HudlessTransfer hudless will be always in SC format
+             // Quick fix for typeless Hudless formats
+@@ -567,6 +573,8 @@
+         dfgPrepare.frameID = willDispatchFrame;
+         dfgPrepare.flags = fgConfig.flags;
+
++        D3D12_RESOURCE_STATES diagnosticMotionState {};
++        D3D12_RESOURCE_STATES diagnosticDepthState {};
+         {
+             auto velocity = GetResource(FG_ResourceType::Velocity, fIndex);
+             if (velocity && IsResourceReady(FG_ResourceType::Velocity, fIndex))
+@@ -574,6 +582,7 @@
+                 LOG_DEBUG("Velocity resource: {:X}", (size_t) velocity->GetResource());
+                 dfgPrepare.motionVectors =
+                     ffxApiGetResourceDX12(velocity->GetResource(), GetFfxApiState(velocity->state));
++                diagnosticMotionState = velocity->state;
+             }
+             else
+             {
+@@ -590,6 +599,7 @@
+             {
+                 LOG_DEBUG("Depth resource: {:X}", (size_t) depth->GetResource());
+                 dfgPrepare.depth = ffxApiGetResourceDX12(depth->GetResource(), GetFfxApiState(depth->state));
++                diagnosticDepthState = depth->state;
+             }
+             else
+             {
+@@ -619,15 +629,56 @@
+
+         dfgPrepare.viewSpaceToMetersFactor = _meterFactor[fIndex];
+
++        LOG_DEBUG("FSR FG prepare frame={} render={}x{} motion={}x{} format={} depth={}x{} format={} "
++                  "scale=({},{}) jitter=({},{}) rect=({},{},{}x{}) camera=({},{},{}) dt_ms={} reset={}",
++                  dfgPrepare.frameID, dfgPrepare.renderSize.width, dfgPrepare.renderSize.height,
++                  dfgPrepare.motionVectors.description.width, dfgPrepare.motionVectors.description.height,
++                  dfgPrepare.motionVectors.description.format, dfgPrepare.depth.description.width,
++                  dfgPrepare.depth.description.height, dfgPrepare.depth.description.format,
++                  dfgPrepare.motionVectorScale.x, dfgPrepare.motionVectorScale.y,
++                  dfgPrepare.jitterOffset.x, dfgPrepare.jitterOffset.y, fgConfig.generationRect.left,
++                  fgConfig.generationRect.top, fgConfig.generationRect.width, fgConfig.generationRect.height,
++                  dfgPrepare.cameraNear, dfgPrepare.cameraFar, dfgPrepare.cameraFovAngleVertical,
++                  dfgPrepare.frameTimeDelta, _reset[fIndex] != 0);
++
++        const bool captureFrame = !fgConfig.allowAsyncWorkloads && state.activeFgInput == FGInput::Upscaler &&
++            state.setInputApiName.value_or(state.currentInputApiName) == ApiUpscalerInput::FFX_DX12 &&
++            DiagnosticCapture.WantsFrame() &&
++            DiagnosticCapture.Record(_device, _gameCommandQueue, _fgCommandList[fIndex], _swapChain, dfgPrepare,
++                diagnosticMotionState, diagnosticDepthState,
++                static_cast<ID3D12Resource*>(fgConfig.HUDLessColor.resource), diagnosticHudlessState);
+         retCode = FfxApiProxy::D3D12_Dispatch(&_fgContext, &dfgPrepare.header);
+         LOG_DEBUG("D3D12_Dispatch result: {0}, frame: {1}, fIndex: {2}, commandList: {3:X}", retCode, willDispatchFrame,
+                   fIndex, (size_t) dfgPrepare.commandList);
+
+         if (retCode == FFX_API_RETURN_OK)
+         {
++            if (FAILED(_fgCommandList[fIndex]->Close()))
++            {
++                if (captureFrame)
++                    DiagnosticCapture.Abort("the FG command list could not be closed");
++            }
++            else
++            {
++                _waitingExecute[fIndex] = true;
++                dispatchResult = ExecuteCommandList(fIndex);
++                {
++                    std::lock_guard lock(_callbackResourceMutex);
++                    _disocclusionFrameIds[fIndex] = !fgConfig.allowAsyncWorkloads &&
++                        state.activeFgInput == FGInput::Upscaler &&
++                        state.setInputApiName.value_or(state.currentInputApiName) == ApiUpscalerInput::FFX_DX12
++                        ? willDispatchFrame : 0;
++                    _disocclusionUsesHudless[fIndex] = fgConfig.HUDLessColor.resource != nullptr;
++                    _disocclusionRenderSize[fIndex] = dfgPrepare.renderSize;
++                }
++                if (captureFrame)
++                    DiagnosticCapture.Submitted(_gameCommandQueue);
++            }
++        }
++        else if (captureFrame)
++        {
+             _fgCommandList[fIndex]->Close();
+-            _waitingExecute[fIndex] = true;
+-            dispatchResult = ExecuteCommandList(fIndex);
++            DiagnosticCapture.Abort("FSR rejected frame preparation");
+         }
+     }
+
+@@ -1040,6 +1091,17 @@
+     callbackLock.unlock();
+
+     auto dispatchResult = FfxApiProxy::D3D12_Dispatch(&_fgContext, &params->header);
++    if (dispatchResult == FFX_API_RETURN_OK && cmdList != nullptr && params->numGeneratedFrames > 0 &&
++        params->outputs[0].resource != nullptr && !Config::Instance()->FGAsync.value_or_default())
++    {
++        DiagnosticCapture.RecordGenerated(_device, cmdList, params->frameID,
++            static_cast<ID3D12Resource*>(params->outputs[0].resource),
++            GetD3D12State(static_cast<FfxApiResourceState>(params->outputs[0].state)), true);
++        RepairDisocclusions(*params, fIndex);
++        DiagnosticCapture.RecordGenerated(_device, cmdList, params->frameID,
++            static_cast<ID3D12Resource*>(params->outputs[0].resource),
++            GetD3D12State(static_cast<FfxApiResourceState>(params->outputs[0].state)));
++    }
+     LOG_DEBUG("D3D12_Dispatch result: {}, fIndex: {}", (UINT) dispatchResult, fIndex);
+
+     _lastFrameId = params->frameID;
+@@ -1047,7 +1109,98 @@
+     return dispatchResult;
+ }
+
++FSRFG_Dx12::FSRFG_Dx12() = default;
++
+ FSRFG_Dx12::~FSRFG_Dx12() { Shutdown(); }
++
++void FSRFG_Dx12::RepairDisocclusions(const ffxDispatchDescFrameGeneration& params, int index)
++{
++    // Sample periodically so the reason survives a diagnostics export without flooding the log.
++    const auto reportSkip = [&params](const char* reason)
++    {
++        if (params.frameID % 120 == 0)
++            LOG_DEBUG("FSR disocclusion repair bypass frame={}: {}", params.frameID, reason);
++    };
++    const auto* config = Config::Instance();
++    if (params.numGeneratedFrames != 1 || params.frameID < 2 || params.reset)
++        return reportSkip("no ordinary interpolated frame");
++    if (config->FGAsync.value_or_default() || config->FGDebugView.value_or_default())
++        return reportSkip("async compute or FSR debug view active");
++    // BeamNG's native FP16 path can leave the FSR callback at its default SRGB tag.
++    // The repair reads and writes matching FP16 surfaces without changing the transfer function.
++    if (params.backbufferTransferFunction != FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB &&
++        params.backbufferTransferFunction != FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB)
++    {
++        if (params.frameID % 120 == 0)
++            LOG_DEBUG("FSR disocclusion repair bypass frame={}: unsupported transfer={}",
++                      params.frameID, static_cast<int>(params.backbufferTransferFunction));
++        return;
++    }
++    if (params.commandList == nullptr || params.presentColor.resource == nullptr ||
++        params.outputs[0].resource == nullptr || params.outputs[0].state != FFX_API_RESOURCE_STATE_UNORDERED_ACCESS)
++        return reportSkip("callback lacks color, command list or writable output");
++
++    std::lock_guard lock(_callbackResourceMutex);
++    const int previousIndex = (index + BUFFER_COUNT - 1) % BUFFER_COUNT;
++    if (_disocclusionFrameIds[index] != params.frameID ||
++        _disocclusionFrameIds[previousIndex] != params.frameID - 1)
++        return reportSkip("no matching pair of native FSR prepare calls");
++    if (!IsInvertedDepth())
++        return reportSkip("depth is not flagged as reversed");
++    if (params.generationRect.left != 0 || params.generationRect.top != 0 ||
++        params.generationRect.width <= 0 || params.generationRect.height <= 0 ||
++        _interpolationWidth[index] != _interpolationWidth[previousIndex] ||
++        _interpolationHeight[index] != _interpolationHeight[previousIndex])
++        return reportSkip("generation rectangle changed or is not full-screen");
++
++    const auto snapshot = [this](FG_ResourceType type, int slot) -> FsrDisocclusion::Texture
++    {
++        auto texture = GetResource(type, slot);
++        if (!texture || texture->copy == nullptr)
++            return {};
++        return { texture->copy, texture->state };
++    };
++    const FsrDisocclusion::Texture color = _disocclusionUsesHudless[index]
++        ? snapshot(FG_ResourceType::HudlessColor, index)
++        : FsrDisocclusion::Texture { static_cast<ID3D12Resource*>(params.presentColor.resource),
++            GetD3D12State(static_cast<FfxApiResourceState>(params.presentColor.state)) };
++    const std::array<FsrDisocclusion::Texture, 4> inputs {{
++        color,
++        snapshot(FG_ResourceType::Velocity, index),
++        snapshot(FG_ResourceType::Depth, previousIndex),
++        snapshot(FG_ResourceType::Depth, index),
++    }};
++    if (!inputs[0].resource || !inputs[1].resource || !inputs[2].resource || !inputs[3].resource)
++        return reportSkip("current color or depth/motion copies missing");
++    const UINT width = params.generationRect.width;
++    const UINT height = params.generationRect.height;
++    const auto depthDesc = inputs[3].resource->GetDesc();
++    const UINT renderWidth = _disocclusionRenderSize[index].width;
++    const UINT renderHeight = _disocclusionRenderSize[index].height;
++    if (renderWidth == 0 || renderHeight == 0 ||
++        depthDesc.Width != renderWidth || depthDesc.Height != renderHeight ||
++        _disocclusionRenderSize[previousIndex].width != renderWidth ||
++        _disocclusionRenderSize[previousIndex].height != renderHeight ||
++        _mvScaleX[index] != static_cast<float>(renderWidth) ||
++        _mvScaleY[index] != static_cast<float>(renderHeight))
++        return reportSkip("render dimensions or motion scales differ from the captured path");
++
++    if (!_disocclusion)
++    {
++        _disocclusion = std::make_unique<FsrDisocclusion::Pass>(_device);
++        if (!_disocclusion->IsInit())
++            LOG_WARN("FSR disocclusion repair unavailable: shader initialization failed");
++    }
++
++    const auto skipped = _disocclusion->Dispatch(static_cast<ID3D12GraphicsCommandList*>(params.commandList), inputs,
++            static_cast<ID3D12Resource*>(params.outputs[0].resource), width, height, renderWidth, renderHeight,
++            static_cast<float>(width), static_cast<float>(height), params.frameID, _disocclusionUsesHudless[index],
++            static_cast<int>(params.backbufferTransferFunction), _gameCommandQueue);
++    if (skipped)
++        reportSkip(skipped);
++    else
++        LOG_DEBUG("FSR disocclusion repair dispatched for frame {}", params.frameID);
++}
+
+ bool FSRFG_Dx12::SetInterpolatedFrameCount(UINT interpolatedFrameCount) { return true; }
+
+@@ -1620,6 +1773,8 @@
+
+     _hudCopy.reset();
+     _hudlessCompareCompute.reset();
++    _disocclusion.reset();
++    std::fill(std::begin(_disocclusionFrameIds), std::end(_disocclusionFrameIds), 0);
+
+     // Disables raw input hooks on destroy
+     _reproject.reset();
+@@ -1963,6 +2118,12 @@
+
+ bool FSRFG_Dx12::Present()
+ {
++    DiagnosticCapture.Poll(_gameCommandQueue);
++    {
++        std::lock_guard lock(_callbackResourceMutex);
++        if (_disocclusion && _gameCommandQueue != nullptr)
++            _disocclusion->OnPresent(_gameCommandQueue);
++    }
+     auto fIndex = GetIndexWillBeDispatched();
+
+     if (Config::Instance()->FGDrawUIOverFG.value_or_default())
+diff --git a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.h b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.h
+--- a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.h
++++ b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.h
+@@ -8,6 +8,8 @@
+ #include <shaders/reproject/Reproject_Dx12.h>
+
+ #include <ffx_framegeneration.h>
++
++namespace FsrDisocclusion { class Pass; }
+
+ class FSRFG_Dx12 : public virtual IFGFeature_Dx12
+ {
+@@ -29,6 +31,10 @@
+     // Dispatched in order on the same queue, one buffer is enough
+     std::unique_ptr<HudCopy_Dx12> _hudCopy;
+     std::unique_ptr<HCC_Dx12> _hudlessCompareCompute;
++    std::unique_ptr<FsrDisocclusion::Pass> _disocclusion;
++    UINT64 _disocclusionFrameIds[BUFFER_COUNT] {};
++    bool _disocclusionUsesHudless[BUFFER_COUNT] {};
++    FfxApiDimensions2D _disocclusionRenderSize[BUFFER_COUNT] {};
+
+     std::unique_ptr<FT_Dx12> _hudlessTransfer[BUFFER_COUNT];
+     ID3D12Resource* _hudlessCopyResource[BUFFER_COUNT] {};
+@@ -70,6 +76,7 @@
+
+     bool ExecuteCommandList(int index);
+     bool Dispatch();
++    void RepairDisocclusions(const ffxDispatchDescFrameGeneration& params, int index);
+     void ConfigureFramePaceTuning();
+     bool HudlessFormatTransfer(int index, ID3D12Device* device, DXGI_FORMAT targetFormat, Dx12Resource* resource);
+     bool UIFormatTransfer(int index, ID3D12Device* device, ID3D12GraphicsCommandList* cmdList, DXGI_FORMAT targetFormat,
+@@ -112,10 +119,7 @@
+     ffxReturnCode_t PresentCallback(ffxCallbackDescFrameGenerationPresent* params);
+     ffxReturnCode_t DispatchCallback(ffxDispatchDescFrameGeneration* params);
+
+-    FSRFG_Dx12() : IFGFeature_Dx12(), IFGFeature()
+-    {
+-        //
+-    }
++    FSRFG_Dx12();
+
+     ~FSRFG_Dx12();
+
+diff --git a/FrameGenNGEngine/hooks/FG_Hooks.cpp b/FrameGenNGEngine/hooks/FG_Hooks.cpp
+--- a/FrameGenNGEngine/hooks/FG_Hooks.cpp
++++ b/FrameGenNGEngine/hooks/FG_Hooks.cpp
+@@ -240,9 +240,6 @@
+ {
+     if (upscaler == "dlss")
+         return { FGInput::Upscaler, FGOutput::DLSSG, 4 };
+-
+-    if (upscaler == "fsr3" || upscaler == "fsr4")
+-        return { FGInput::Upscaler, FGOutput::FSRFG, 2 };
+
+     if (upscaler == "xess")
+         return { FGInput::Upscaler, FGOutput::XeFG, 2 };
+diff --git a/FrameGenNGEngine/inputs/FfxApi_Dx12.cpp b/FrameGenNGEngine/inputs/FfxApi_Dx12.cpp
+--- a/FrameGenNGEngine/inputs/FfxApi_Dx12.cpp
++++ b/FrameGenNGEngine/inputs/FfxApi_Dx12.cpp
+@@ -77,6 +77,7 @@
+     State::Instance().dynamicResolution = (initParams->flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) != 0;
+
+     params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, initFlags);
++    params->Set(OptiKeys::FSR_InfiniteDepth, (initParams->flags & FFX_UPSCALE_ENABLE_DEPTH_INFINITE) != 0 ? 1 : 0);
+
+     params->Set(NVSDK_NGX_Parameter_Width, pExecParams->renderSize.width);
+     params->Set(NVSDK_NGX_Parameter_Height, pExecParams->renderSize.height);
+@@ -396,7 +397,7 @@
+     }
+
+     auto* commandList = static_cast<ID3D12GraphicsCommandList*>(dispatchDesc->commandList);
+-    UpscalerInputsDx12::UpscaleStart(commandList, params, feature);
++    UpscalerInputsDx12::UpscaleStart(commandList, params, feature, dispatchDesc);
+     const auto dispatchResult = FfxApiProxy::D3D12_Dispatch(context, desc);
+     UpscalerInputsDx12::UpscaleEnd(commandList, params, feature);
+
+diff --git a/FrameGenNGEngine/inputs/FfxApi_Vk.cpp b/FrameGenNGEngine/inputs/FfxApi_Vk.cpp
+--- a/FrameGenNGEngine/inputs/FfxApi_Vk.cpp
++++ b/FrameGenNGEngine/inputs/FfxApi_Vk.cpp
+@@ -253,6 +253,7 @@
+     State::Instance().dynamicResolution = (initParams->flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) != 0;
+
+     params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, initFlags);
++    params->Set(OptiKeys::FSR_InfiniteDepth, (initParams->flags & FFX_UPSCALE_ENABLE_DEPTH_INFINITE) != 0 ? 1 : 0);
+
+     params->Set(NVSDK_NGX_Parameter_Width, pExecParams->renderSize.width);
+     params->Set(NVSDK_NGX_Parameter_Height, pExecParams->renderSize.height);
+diff --git a/FrameGenNGEngine/inputs/FfxApiExe_Dx12.cpp b/FrameGenNGEngine/inputs/FfxApiExe_Dx12.cpp
+--- a/FrameGenNGEngine/inputs/FfxApiExe_Dx12.cpp
++++ b/FrameGenNGEngine/inputs/FfxApiExe_Dx12.cpp
+@@ -388,7 +388,7 @@
+     }
+
+     auto* commandList = static_cast<ID3D12GraphicsCommandList*>(dispatchDesc->commandList);
+-    UpscalerInputsDx12::UpscaleStart(commandList, params, feature);
++    UpscalerInputsDx12::UpscaleStart(commandList, params, feature, dispatchDesc);
+     const auto dispatchResult = _D3D12_Dispatch(context, desc);
+     UpscalerInputsDx12::UpscaleEnd(commandList, params, feature);
+
+diff --git a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs.cpp b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs.cpp
+--- a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs.cpp
++++ b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs.cpp
+@@ -4,6 +4,7 @@
+ #include <State.h>
+ #include <Config.h>
+ #include <MathUtils.h>
++#include <cmath>
+
+ using namespace OptiMath;
+
+@@ -48,6 +49,29 @@
+     return values;
+ }
+
++void UpscalerInputs::ApplyNativeFsrFrameMetadata(const NVSDK_NGX_Parameter& parameters, FG_Constants& constants,
++                                                CameraValues& camera, double& frameTimeDelta)
++{
++    int infiniteDepth = 0;
++    if (State::Instance().activeFgOutput != FGOutput::FSRFG ||
++        parameters.Get(OptiKeys::FSR_InfiniteDepth, &infiniteDepth) != NVSDK_NGX_Result_Success)
++        return;
++
++    if (infiniteDepth != 0)
++        constants.flags |= FG_Flags::InfiniteDepth;
++
++    float sourceFrameTime = 0.0f;
++    if (parameters.Get(OptiKeys::FSR_FrameTimeDelta, &sourceFrameTime) == NVSDK_NGX_Result_Success &&
++        std::isfinite(sourceFrameTime) && sourceFrameTime > 0.0f)
++        frameTimeDelta = sourceFrameTime;
++
++    float sourceMeterFactor = 0.0f;
++    if (Config::Instance()->FsrUseFsrInputValues.value_or_default() &&
++        parameters.Get(OptiKeys::FSR_ViewSpaceToMetersFactor, &sourceMeterFactor) == NVSDK_NGX_Result_Success &&
++        std::isfinite(sourceMeterFactor) && sourceMeterFactor >= 0.0f)
++        camera.meterFactor = sourceMeterFactor;
++}
++
+ FG_Constants UpscalerInputs::GetFGConstants(IFeature* feature)
+ {
+     FG_Constants constants {};
+diff --git a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs.h b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs.h
+--- a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs.h
++++ b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs.h
+@@ -17,4 +17,6 @@
+ // Also updates State::lastFsrCameraNear/Far
+ CameraValues GetCameraValues(const NVSDK_NGX_Parameter& parameters, IFeature* feature);
+ FG_Constants GetFGConstants(IFeature* feature);
++void ApplyNativeFsrFrameMetadata(const NVSDK_NGX_Parameter& parameters, FG_Constants& constants,
++                                 CameraValues& camera, double& frameTimeDelta);
+ } // namespace UpscalerInputs
+diff --git a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp
+--- a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp
++++ b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp
+@@ -5,10 +5,29 @@
+ #include <resource_tracking/ResTrack_dx12.h>
+ #include "shaders/depth_scale/DS_Dx12.h"
+ #include "MathUtils.h"
++#include "ffx_upscale.h"
+
+ using namespace OptiMath;
+ static DS_Dx12* DepthScale = nullptr;
+
++static D3D12_RESOURCE_STATES ResolveNativeFsrInputState(uint32_t state, D3D12_RESOURCE_STATES fallback)
++{
++    switch (state)
++    {
++    case FFX_API_RESOURCE_STATE_COMMON: return D3D12_RESOURCE_STATE_COMMON;
++    case FFX_API_RESOURCE_STATE_GENERIC_READ: return D3D12_RESOURCE_STATE_GENERIC_READ;
++    case FFX_API_RESOURCE_STATE_COMPUTE_READ: return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    case FFX_API_RESOURCE_STATE_PIXEL_READ: return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    case FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ:
++        return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    case FFX_API_RESOURCE_STATE_UNORDERED_ACCESS: return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    case FFX_API_RESOURCE_STATE_COPY_SRC: return D3D12_RESOURCE_STATE_COPY_SOURCE;
++    case FFX_API_RESOURCE_STATE_COPY_DEST: return D3D12_RESOURCE_STATE_COPY_DEST;
++    case FFX_API_RESOURCE_STATE_RENDER_TARGET: return D3D12_RESOURCE_STATE_RENDER_TARGET;
++    default: return fallback;
++    }
++}
++
+ void UpscalerInputsDx12::Init(ID3D12Device* device)
+ {
+     if (State::Instance().activeFgInput != FGInput::Upscaler)
+@@ -28,7 +47,7 @@
+ }
+
+ void UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Parameter* InParameters,
+-                                      IFeature_Dx12* feature)
++                                     IFeature_Dx12* feature, const ffxDispatchDescUpscale* nativeFsrDispatch)
+ {
+     Hudfix_Dx12::SetSkipStatus(true);
+
+@@ -46,6 +65,8 @@
+         return;
+
+     auto fgConstants = UpscalerInputs::GetFGConstants(feature);
++    double frameTimeDelta = State::Instance().lastFGFrameTime;
++    UpscalerInputs::ApplyNativeFsrFrameMetadata(*InParameters, fgConstants, camera, frameTimeDelta);
+
+     fg->EvaluateState(_device, fgConstants);
+
+@@ -69,7 +90,7 @@
+
+     auto aspectRatio = (float) feature->DisplayWidth() / (float) feature->DisplayHeight();
+     fg->SetCameraValues(camera.cameraNear, camera.cameraFar, camera.cameraVFov, aspectRatio, camera.meterFactor);
+-    fg->SetFrameTimeDelta(State::Instance().lastFGFrameTime);
++    fg->SetFrameTimeDelta(frameTimeDelta);
+     fg->SetMVScale(mvScaleX, mvScaleY);
+     fg->SetJitter(jitterX, jitterY);
+     fg->SetReset(reset);
+@@ -98,6 +119,30 @@
+
+         LOG_DEBUG("(FG) copy buffers for fgUpscaledImage[{}], frame: {}", frameIndex, fg->FrameCount());
+
++        auto* config = Config::Instance();
++        auto velocityState = static_cast<D3D12_RESOURCE_STATES>(
++            config->MVResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
++        auto depthState = static_cast<D3D12_RESOURCE_STATES>(
++            config->DepthResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
++        if (nativeFsrDispatch != nullptr && State::Instance().activeFgOutput == FGOutput::FSRFG)
++        {
++            velocityState = ResolveNativeFsrInputState(nativeFsrDispatch->motionVectors.state, velocityState);
++            depthState = ResolveNativeFsrInputState(nativeFsrDispatch->depth.state, depthState);
++            LOG_DEBUG("Native FSR FG input states, frame {}: motion FFX {:#x} -> DX12 {:#x}, depth FFX {:#x} -> DX12 {:#x}",
++                      fg->FrameCount(), nativeFsrDispatch->motionVectors.state, static_cast<uint32_t>(velocityState),
++                      nativeFsrDispatch->depth.state, static_cast<uint32_t>(depthState));
++            const auto& input = *nativeFsrDispatch;
++            LOG_DEBUG("FSR FG source frame={} render={}x{} upscale={}x{} motion={}x{} format={} "
++                      "depth={}x{} format={} scale=({},{}) jitter=({},{}) reset={} dt_ms={}",
++                      fg->FrameCount(), input.renderSize.width, input.renderSize.height,
++                      input.upscaleSize.width, input.upscaleSize.height,
++                      input.motionVectors.description.width, input.motionVectors.description.height,
++                      input.motionVectors.description.format, input.depth.description.width,
++                      input.depth.description.height, input.depth.description.format,
++                      input.motionVectorScale.x, input.motionVectorScale.y, input.jitterOffset.x,
++                      input.jitterOffset.y, input.reset, input.frameTimeDelta);
++        }
++
+         ID3D12Resource* paramVelocity = nullptr;
+         if (InParameters->Get(NVSDK_NGX_Parameter_MotionVectors, &paramVelocity) != NVSDK_NGX_Result_Success)
+             InParameters->Get(NVSDK_NGX_Parameter_MotionVectors, (void**) &paramVelocity);
+@@ -108,8 +153,7 @@
+             setResource.type = FG_ResourceType::Velocity;
+             setResource.cmdList = commandList;
+             setResource.resource = paramVelocity;
+-            setResource.state = (D3D12_RESOURCE_STATES) Config::Instance()->MVResourceBarrier.value_or(
+-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++            setResource.state = velocityState;
+             setResource.validity = FG_ResourceValidity::ValidNow;
+
+             if (feature->LowResMV())
+@@ -171,8 +215,7 @@
+                 setResource.resource = paramDepth;
+                 setResource.width = feature->RenderWidth();
+                 setResource.height = feature->RenderHeight();
+-                setResource.state = (D3D12_RESOURCE_STATES) Config::Instance()->DepthResourceBarrier.value_or(
+-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++                setResource.state = depthState;
+                 setResource.validity = FG_ResourceValidity::ValidNow;
+
+                 fg->SetResource(&setResource);
+diff --git a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.h b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.h
+--- a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.h
++++ b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.h
+@@ -2,6 +2,8 @@
+ #include "SysUtils.h"
+ #include <NVNGX_Parameter.h>
+ #include <upscalers/IFeature_Dx12.h>
++
++struct ffxDispatchDescUpscale;
+
+ class UpscalerInputsDx12
+ {
+@@ -12,7 +14,7 @@
+     static void Init(ID3D12Device* device);
+     static void Reset();
+     static void UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Parameter* InParameters,
+-                             IFeature_Dx12* feature);
++                             IFeature_Dx12* feature, const ffxDispatchDescUpscale* nativeFsrDispatch = nullptr);
+     static void UpscaleEnd(ID3D12GraphicsCommandList* InCmdList, NVSDK_NGX_Parameter* InParameters,
+                            IFeature_Dx12* feature);
+ };
+diff --git a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Vk.cpp b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Vk.cpp
+--- a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Vk.cpp
++++ b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Vk.cpp
+@@ -47,6 +47,9 @@
+         return;
+
+     auto constants = UpscalerInputs::GetFGConstants(feature);
++    auto camera = UpscalerInputs::GetCameraValues(*parameters, feature);
++    double frameTimeDelta = state.lastFGFrameTime;
++    UpscalerInputs::ApplyNativeFsrFrameMetadata(*parameters, constants, camera, frameTimeDelta);
+     fg->EvaluateState(constants);
+
+     // Present dispatches the previous frame's data
+@@ -71,10 +74,9 @@
+     parameters->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &jitterX);
+     parameters->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &jitterY);
+
+-    auto camera = UpscalerInputs::GetCameraValues(*parameters, feature);
+     auto aspectRatio = (float) feature->DisplayWidth() / (float) feature->DisplayHeight();
+     fg->SetCameraValues(camera.cameraNear, camera.cameraFar, camera.cameraVFov, aspectRatio, camera.meterFactor);
+-    fg->SetFrameTimeDelta(state.lastFGFrameTime);
++    fg->SetFrameTimeDelta(frameTimeDelta);
+     fg->SetMVScale(mvScaleX, mvScaleY);
+     fg->SetJitter(jitterX, jitterY);
+     fg->SetReset(reset);
+diff --git a/FrameGenNGEngine/OptiTypes.h b/FrameGenNGEngine/OptiTypes.h
+--- a/FrameGenNGEngine/OptiTypes.h
++++ b/FrameGenNGEngine/OptiTypes.h
+@@ -26,6 +26,7 @@
+ inline constexpr CString FSR_CameraFovVertical = "FSR.cameraFovAngleVertical";
+ inline constexpr CString FSR_FrameTimeDelta = "FSR.frameTimeDelta";
+ inline constexpr CString FSR_ViewSpaceToMetersFactor = "FSR.viewSpaceToMetersFactor";
++inline constexpr CString FSR_InfiniteDepth = "FSR.infiniteDepth";
+ inline constexpr CString FSR_TransparencyAndComp = "FSR.transparencyAndComposition";
+ inline constexpr CString FSR_Reactive = "FSR.reactive";
+
+diff --git a/FrameGenNGEngine/hooks/Dxgi_Hooks.cpp b/FrameGenNGEngine/hooks/Dxgi_Hooks.cpp
+--- a/FrameGenNGEngine/hooks/Dxgi_Hooks.cpp
++++ b/FrameGenNGEngine/hooks/Dxgi_Hooks.cpp
+@@ -2,6 +2,7 @@
+ #include "Dxgi_Hooks.h"
+
+ #include "DxgiFactory_Hooks.h"
++#include <misc/BeamNGHdrBridge.h>
+
+ #include <proxies/Dxgi_Proxy.h>
+ #include <proxies/D3D12_Proxy.h>
+@@ -280,11 +281,15 @@ void DxgiHooks::Hook()
+ {
+     std::lock_guard<std::mutex> lock(hookMutex);
+
+-    // If not spoofing and
+-    // using no frame generation (or Nukem's) and
+-    // not using DXGI spoofing we don't need DXGI hooks
+-    // Probably I forgot something but we can add it later
+-    if (!Config::Instance()->OverlayMenu.value_or_default() &&
++    // The DX12 shader encodes scRGB as HDR10 even when no FG provider is selected.
++    auto* config = Config::Instance();
++    const bool hdrOnly = config->FGInput.value_or_default() == FGInput::NoFG && BeamNGHdrBridge::IsEnabled();
++    if (hdrOnly)
++    {
++        config->DxgiFactoryWrapping.set_volatile_value(true);
++        LOG_INFO("BeamNG DXGI HDR bridge enabled without Frame Generation");
++    }
++    if (!hdrOnly && !Config::Instance()->OverlayMenu.value_or_default() &&
+         (Config::Instance()->FGInput.value_or_default() == FGInput::NoFG ||
+          Config::Instance()->FGInput.value_or_default() == FGInput::NvngxFG) &&
+         !Config::Instance()->DxgiSpoofing.value_or_default())
