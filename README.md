@@ -26,13 +26,18 @@ BeamNG's FPS counter shows the base frame rate. On NVIDIA GPUs, press **Alt+R** 
 
 ## Quick installation
 
-1. Close BeamNG and download the **FrameGenNG ZIP** from the [latest release](https://github.com/ragnarok179/FrameGenNG/releases/latest).
-2. In your Steam Library, right-click **BeamNG.drive → Manage → Browse local files**.
-3. Extract the `FrameGenNG` folder directly into that folder, next to `Bin64`.
-4. Open `FrameGenNG Manager.vbs` and select **Install**.
-5. Launch BeamNG in **DirectX 12** and enable Frame Generation in the graphics settings.
+1. Close BeamNG.drive.
+2. Extract the `FrameGenNG` folder directly into the BeamNG root folder. (You can find it through Steam: Library → Right-click BeamNG.drive → Manage → Browse local files.)
+3. Open `FrameGenNG Manager.vbs`.
+4. Select **Install**.
+5. Start BeamNG in **DirectX 12** and open **Options → Graphics**.
+6. Select **DLSS** or **XeSS**, then enable **Frame Generation** below the upscaling settings. Restart BeamNG if you switch between DLSS and XeSS.
 
-BeamNG may warn about `dxgi.dll` or `d3d12.dll`. FrameGenNG uses these files to load its graphics components. Other mods using the same filenames can conflict. Steam Overlay remains available for Steam Input.
+BeamNG will warn about `dxgi.dll` and, on RTX 20/30, `d3d12.dll`. This is expected: these proxy libraries load the FrameGenNG graphics layer. Select **Cancel** in that warning if you do not want BeamNG to show it again.
+
+Other graphics injectors or wrappers that install their own `dxgi.dll` or `d3d12.dll` next to the BeamNG executable may conflict with FrameGenNG. Remove or disable the other injector before installing FrameGenNG.
+
+The Steam Overlay remains available for Steam Input and Steam Controller support. Other known third-party overlays stay blocked by the Frame Generation renderer for stability.
 
 ## Safe removal and recovery
 
