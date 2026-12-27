@@ -41,10 +41,10 @@ Streamline and NGX DLLs remain subject to NVIDIA's terms. They are loaded as sep
 ## MFG Unlocker
 
 - Project: <https://github.com/dashdogy/MFG-Unlocker>
-- Integrated version: 1.7.1
-- License: MIT (`licenses/MFGUnlocker_LICENSE.txt`)
+- Integrated version: [1.7.2](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.7.2)
+- License: MIT (`licenses/MFGUnlocker_LICENSE.txt`). Intel-derived XeSS program data is subject to separate terms. See [third-party notices](licenses/MFGUnlocker_NOTICE.md).
 - Packaged file: `FrameGenNGMFG.asi`
-- SHA-256: `5a389e6cad23b2b607e1dc224e9e86ee32d6ef46f0557b6c6f8137feadf0aa74`
+- SHA-256: `a9b1c01727fa72763bef8f604e44ec165ce1c98272de00719572b766a11cf28f`
 
 The NativeRTX profile loads this component from FrameGenNG's private plugin folder to provide Ada multi-frame capability and upstream BeamNG/pacing fixes. Its own interface is disabled; BeamNG's FrameGenNG controls remain authoritative. RTX 20/30 keep their existing compatibility path.
 
