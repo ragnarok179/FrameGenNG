@@ -26,6 +26,8 @@ $script:PatchPaths = @(
     Join-Path $script:RendererRoot 'native-upscaler-timing-guard.patch'
     Join-Path $script:RendererRoot 'native-fsr-scrgb-and-frame-size.patch'
     Join-Path $script:RendererRoot 'beamng-041.patch'
+    Join-Path $script:RendererRoot 'framegenng-108.patch'
+    Join-Path $script:RendererRoot 'vulkan-native-fsr-repair.patch'
 )
 $script:ResourceTemplatePath = Join-Path $script:RendererRoot 'FrameGenNG.rc'
 
@@ -265,6 +267,7 @@ function Apply-RendererPatches {
 function Build-NativeRenderer {
     param([Parameter(Mandatory)] [string]$MSBuildPath)
 
+    & (Join-Path $script:RendererRoot 'prepare-vulkan-shaders.ps1') -EngineRoot $script:EngineRoot
     $projectPath = Join-Path $script:EngineRoot 'FrameGenNGEngine.vcxproj'
     $solutionDirectory = $script:SourceRoot.TrimEnd('\') + '\'
 

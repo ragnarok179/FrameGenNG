@@ -1,0 +1,2655 @@
+diff --git a/FrameGenNGEngine/inputs/FfxApi_Vk.cpp b/FrameGenNGEngine/inputs/FfxApi_Vk.cpp
+--- a/FrameGenNGEngine/inputs/FfxApi_Vk.cpp
++++ b/FrameGenNGEngine/inputs/FfxApi_Vk.cpp
+@@ -1,80 +1,22 @@
+ #include "pch.h"
+ #include "FfxApi_Vk.h"
+-
+-#include <Util.h>
+ #include <Config.h>
+-#include <resource.h>
+-#include <NVNGX_Parameter.h>
+-
++#include <State.h>
++#include <framegen/IFGFeature_Vk.h>
++#include <hudfix/Hudfix_Vk.h>
+ #include <proxies/FfxApi_Proxy.h>
+-
+ #include <ffx_upscale.h>
+ #include <vk/ffx_api_vk.h>
+-
+-#include <nvsdk_ngx_vk.h>
+-#include <nvsdk_ngx_helpers_vk.h>
+-
+-static std::unordered_map<ffxContext, ffxCreateContextDescUpscale> _initParams;
+-static std::unordered_map<ffxContext, NVSDK_NGX_Parameter*> _nvParams;
+-static std::unordered_map<ffxContext, NVSDK_NGX_Handle*> _contexts;
+-static VkDevice _vkDevice = nullptr;
+-static VkPhysicalDevice _vkPhysicalDevice = nullptr;
+-static PFN_vkGetDeviceProcAddr _vkDeviceProcAddress = nullptr;
+-static bool _nvnxgInited = false;
+-static float qualityRatios[] = { 1.0f, 1.5f, 1.7f, 2.0f, 3.0f };
+-static size_t _contextCounter = 0x00001ee7;
+-
+-static VkImageView depthImageView = nullptr;
+-static VkImageView expImageView = nullptr;
+-static VkImageView biasImageView = nullptr;
+-static VkImageView colorImageView = nullptr;
+-static VkImageView mvImageView = nullptr;
+-static VkImageView outputImageView = nullptr;
+-static VkImageView fsrReactiveView = nullptr;
+-static VkImageView fsrTransparencyView = nullptr;
+-static NVSDK_NGX_Resource_VK depthNVRes {};
+-static NVSDK_NGX_Resource_VK expNVRes {};
+-static NVSDK_NGX_Resource_VK biasNVRes {};
+-static NVSDK_NGX_Resource_VK colorNVRes {};
+-static NVSDK_NGX_Resource_VK mvNVRes {};
+-static NVSDK_NGX_Resource_VK outputNVRes {};
+-static NVSDK_NGX_Resource_VK fsrReactiveNVRes {};
+-static NVSDK_NGX_Resource_VK fsrTransparencyNVRes {};
+-
+-static float halton(int32_t index, int32_t base)
+-{
+-    float f = 1.0f, result = 0.0f;
+-
+-    for (int32_t currentIndex = index; currentIndex > 0;)
+-    {
+-
+-        f /= (float) base;
+-        result = result + f * (float) (currentIndex % base);
+-        currentIndex = (uint32_t) (floorf((float) (currentIndex) / (float) (base)));
+-    }
+-
+-    return result;
+-}
+-
+-static bool ffxGetJitterOffsetLocal(float* outX, float* outY, int32_t index, int32_t phaseCount)
+-{
+-    if (outX == nullptr)
+-        return false;
+-
+-    if (outY == nullptr)
+-        return false;
+-
+-    if (phaseCount <= 0)
+-        return false;
+-
+-    const float x = halton((index % phaseCount) + 1, 2) - 0.5f;
+-    const float y = halton((index % phaseCount) + 1, 3) - 0.5f;
+-
+-    *outX = x;
+-    *outY = y;
+-
+-    return true;
+-}
++#include <mutex>
++
++namespace
++{
++struct UpscaleInfo
++{
++    uint32_t flags, width, height;
++};
++std::mutex contextLock;
++std::unordered_map<ffxContext, UpscaleInfo> contexts;
+ 
+ static VkFormat ffxApiGetVkFormat(uint32_t fmt)
+ {
+@@ -176,656 +118,164 @@
+     }
+ }
+ 
+-static bool CreateIVandNVRes(FfxApiResource resource, VkImageView* imageView, NVSDK_NGX_Resource_VK* nvResource)
+-{
+-    VkImageViewCreateInfo createInfo {};
+-    createInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+-    createInfo.image = (VkImage) resource.resource;
+-    createInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+-    createInfo.format = ffxApiGetVkFormat(resource.description.format);
+-    createInfo.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+-    createInfo.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+-    createInfo.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+-    createInfo.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+-
+-    createInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_NONE;
+-    if (resource.description.usage & FFX_API_RESOURCE_USAGE_DEPTHTARGET)
+-        createInfo.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+-    else if (resource.description.usage & FFX_API_RESOURCE_USAGE_STENCILTARGET)
+-        createInfo.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+-    else
+-        createInfo.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_COLOR_BIT;
+-
+-    createInfo.subresourceRange.baseMipLevel = 0;
+-    createInfo.subresourceRange.levelCount = 1;
+-    createInfo.subresourceRange.baseArrayLayer = 0;
+-    createInfo.subresourceRange.layerCount = 1;
+-
+-    auto result = vkCreateImageView(_vkDevice, &createInfo, nullptr, imageView);
+-
+-    if (result != VK_SUCCESS)
+-    {
+-        LOG_ERROR("vkCreateImageView error!: {:X}", (int) result);
++VkImageLayout InputLayout(uint32_t state)
++{
++    switch (state)
++    {
++    case FFX_API_RESOURCE_STATE_COMPUTE_READ:
++    case FFX_API_RESOURCE_STATE_PIXEL_READ:
++    case FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ: return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    case FFX_API_RESOURCE_STATE_GENERIC_READ:
++    case FFX_API_RESOURCE_STATE_COMMON:
++    case FFX_API_RESOURCE_STATE_UNORDERED_ACCESS: return VK_IMAGE_LAYOUT_GENERAL;
++    case FFX_API_RESOURCE_STATE_COPY_SRC: return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    case FFX_API_RESOURCE_STATE_COPY_DEST: return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    case FFX_API_RESOURCE_STATE_RENDER_TARGET: return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++    default: return VK_IMAGE_LAYOUT_UNDEFINED;
++    }
++}
++
++bool Capture(IFGFeature_Vk& fg, const UpscaleInfo& init, const ffxDispatchDescUpscale& d)
++{
++    auto& state = State::Instance();
++    const auto w = d.upscaleSize.width ? d.upscaleSize.width : init.width;
++    const auto h = d.upscaleSize.height ? d.upscaleSize.height : init.height;
++    if (!w || !h || !d.commandList || !d.renderSize.width || !d.renderSize.height ||
++        !fg.HasSwapchain() || state.isShuttingDown || state.activeFgInput != FGInput::Upscaler ||
++        state.activeFgOutput != FGOutput::FSRFG)
+         return false;
+-    }
+-
+-    (*nvResource).Type = NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW;
+-    (*nvResource).Resource.ImageViewInfo.ImageView = *imageView;
+-    (*nvResource).Resource.ImageViewInfo.Image = createInfo.image;
+-    (*nvResource).Resource.ImageViewInfo.SubresourceRange = createInfo.subresourceRange;
+-    (*nvResource).Resource.ImageViewInfo.Height = resource.description.height;
+-    (*nvResource).Resource.ImageViewInfo.Width = resource.description.width;
+-    (*nvResource).Resource.ImageViewInfo.Format = ffxApiGetVkFormat(resource.description.format);
+-    (*nvResource).ReadWrite = (resource.description.usage & FFX_API_RESOURCE_USAGE_UAV) > 0;
+-
+-    return true;
+-}
+-
+-static bool CreateDLSSContext(ffxContext handle, const ffxDispatchDescUpscale* pExecParams)
+-{
+-    LOG_DEBUG("context: {:X}", (size_t) handle);
+-
+-    if (!_nvParams.contains(handle))
++
++    state.setInputApiName = ApiUpscalerInput::FFX_VK;
++    FG_Constants c {};
++    c.displayWidth = w;
++    c.displayHeight = h;
++    if (init.flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) c.flags |= FG_Flags::Hdr;
++    if (init.flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) c.flags |= FG_Flags::InvertedDepth;
++    if (init.flags & FFX_UPSCALE_ENABLE_DEPTH_INFINITE) c.flags |= FG_Flags::InfiniteDepth;
++    if (init.flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) c.flags |= FG_Flags::JitteredMVs;
++    const bool full = (init.flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0;
++    if (full) c.flags |= FG_Flags::DisplayResolutionMVs;
++    if (Config::Instance()->FGAsync.value_or_default()) c.flags |= FG_Flags::Async;
++    fg.EvaluateState(c);
++    if (!Config::Instance()->IsFGEnabled()) return false;
++    OwnedLockGuard lock(fg.Mutex, 4);
++    fg.StartNewFrame();
++    // Reject stale input after a loading stall. Wait for fresh consecutive
++    // frames before enabling the swapchain callback again.
++    if (state.lastFGFrameTime > 150.0 || d.frameTimeDelta > 150.0f)
++    {
++        if (fg.IsActive()) fg.Deactivate();
++        fg.UpdateTarget();
+         return false;
+-
+-    NVSDK_NGX_Handle* nvHandle = nullptr;
+-    auto params = _nvParams[handle];
+-    auto initParams = &_initParams[handle];
+-    auto commandList = (VkCommandBuffer) pExecParams->commandList;
+-
+-    UINT initFlags = 0;
+-
+-    if (initParams->flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE)
+-        initFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
+-
+-    if (initParams->flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED)
+-        initFlags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
+-
+-    if (initParams->flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE)
+-        initFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+-
+-    if (initParams->flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION)
+-        initFlags |= NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
+-
+-    if ((initParams->flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) == 0)
+-        initFlags |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+-
+-    State::Instance().dynamicResolution = (initParams->flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) != 0;
+-
+-    params->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, initFlags);
+-    params->Set(OptiKeys::FSR_InfiniteDepth, (initParams->flags & FFX_UPSCALE_ENABLE_DEPTH_INFINITE) != 0 ? 1 : 0);
+-
+-    params->Set(NVSDK_NGX_Parameter_Width, pExecParams->renderSize.width);
+-    params->Set(NVSDK_NGX_Parameter_Height, pExecParams->renderSize.height);
+-    params->Set(NVSDK_NGX_Parameter_OutWidth, initParams->maxUpscaleSize.width);
+-    params->Set(NVSDK_NGX_Parameter_OutHeight, initParams->maxUpscaleSize.height);
+-    params->Set("FSR.upscaleSize.width", pExecParams->upscaleSize.width);
+-    params->Set("FSR.upscaleSize.height", pExecParams->upscaleSize.height);
+-
+-    auto width = pExecParams->upscaleSize.width > 0 ? pExecParams->upscaleSize.width : initParams->maxUpscaleSize.width;
+-
+-    auto ratio = (float) width / (float) pExecParams->renderSize.width;
+-
+-    LOG_INFO("renderWidth: {}, maxWidth: {}, ratio: {}", pExecParams->renderSize.width, width, ratio);
+-
+-    if (ratio <= 3.0 && ratio > 2.0)
+-        params->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_UltraPerformance);
+-    else if (ratio <= 2.0 && ratio > 1.7)
+-        params->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_MaxPerf);
+-    else if (ratio <= 1.7 && ratio > 1.5)
+-        params->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_Balanced);
+-    else if (ratio <= 1.5 && ratio > 1.3)
+-        params->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_MaxQuality);
+-    else if (ratio <= 1.3 && ratio > 1.0)
+-        params->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_UltraQuality);
+-    else
+-        params->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_DLAA);
+-
+-    auto nvngxResult = NVSDK_NGX_VULKAN_CreateFeature(commandList, NVSDK_NGX_Feature_SuperSampling, params, &nvHandle);
+-    if (nvngxResult != NVSDK_NGX_Result_Success)
+-    {
+-        LOG_ERROR("NVSDK_NGX_VULKAN_CreateFeature error: {:X}", (UINT) nvngxResult);
+-        return false;
+-    }
+-
+-    _contexts[handle] = nvHandle;
+-    LOG_INFO("context created: {:X}", (size_t) handle);
+-
+-    return true;
+-}
+-
+-static std::optional<float> GetQualityOverrideRatioFfx(const uint32_t input)
+-{
+-    std::optional<float> output;
+-
+-    auto sliderLimit = Config::Instance()->ExtendedLimits.value_or(false) ? 0.1f : 1.0f;
+-
+-    if (Config::Instance()->UpscaleRatioOverrideEnabled.value_or(false) &&
+-        Config::Instance()->UpscaleRatioOverrideValue.value_or(1.3f) >= sliderLimit)
+-    {
+-        output = Config::Instance()->UpscaleRatioOverrideValue.value_or(1.3f);
+-
+-        return output;
+-    }
+-
+-    if (!Config::Instance()->QualityRatioOverrideEnabled.value_or(false))
+-        return output; // override not enabled
+-
+-    switch (input)
+-    {
+-    case FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE:
+-        if (Config::Instance()->QualityRatio_UltraPerformance.value_or(3.0f) >= sliderLimit)
+-            output = Config::Instance()->QualityRatio_UltraPerformance.value_or(3.0f);
+-
+-        break;
+-
+-    case FFX_UPSCALE_QUALITY_MODE_PERFORMANCE:
+-        if (Config::Instance()->QualityRatio_Performance.value_or(2.0f) >= sliderLimit)
+-            output = Config::Instance()->QualityRatio_Performance.value_or(2.0f);
+-
+-        break;
+-
+-    case FFX_UPSCALE_QUALITY_MODE_BALANCED:
+-        if (Config::Instance()->QualityRatio_Balanced.value_or(1.7f) >= sliderLimit)
+-            output = Config::Instance()->QualityRatio_Balanced.value_or(1.7f);
+-
+-        break;
+-
+-    case FFX_UPSCALE_QUALITY_MODE_QUALITY:
+-        if (Config::Instance()->QualityRatio_Quality.value_or(1.5f) >= sliderLimit)
+-            output = Config::Instance()->QualityRatio_Quality.value_or(1.5f);
+-
+-        break;
+-
+-    case FFX_UPSCALE_QUALITY_MODE_NATIVEAA:
+-        if (Config::Instance()->QualityRatio_DLAA.value_or(1.0f) >= sliderLimit)
+-            output = Config::Instance()->QualityRatio_DLAA.value_or(1.0f);
+-
+-        break;
+-
+-    default:
+-        LOG_WARN("Unknown quality: {0}", (int) input);
+-        break;
+-    }
+-
+-    if (output.has_value())
+-        LOG_DEBUG("ratio: {}", output.value());
+-    else
+-        LOG_DEBUG("ratio: no value");
+-
+-    return output;
++    }
++    fg.SetCameraValues(d.cameraNear, d.cameraFar, d.cameraFovAngleVertical, float(w) / h,
++                       d.viewSpaceToMetersFactor > 0 ? d.viewSpaceToMetersFactor : 1.0f);
++    fg.SetFrameTimeDelta(d.frameTimeDelta > 0 ? d.frameTimeDelta : state.lastFGFrameTime);
++    fg.SetMVScale(d.motionVectorScale.x, d.motionVectorScale.y);
++    fg.SetJitter(d.jitterOffset.x, d.jitterOffset.y);
++    fg.SetReset(d.reset);
++    fg.SetInterpolationRect(w, h);
++    if (!fg.IsActive() && !fg.IsPaused()) fg.Activate();
++    if (!fg.IsActive() || fg.IsPaused()) return false;
++
++    auto input = [&](const FfxApiResource& src, FG_ResourceType type, uint32_t width, uint32_t height)
++    {
++        VkFGResource r {};
++        r.type = type;
++        r.image = (VkImage)src.resource;
++        r.layout = InputLayout(src.state);
++        r.format = ffxApiGetVkFormat(src.description.format);
++        if (type == FG_ResourceType::Depth)
++        {
++            // Copy depth to the exact VkImage format. FFX encodes D24 as
++            // R32_UINT and carries the stencil aspect separately from depth.
++            const VkFormat actual = Hudfix_Vk::DepthFormat(r.image);
++            if (actual != VK_FORMAT_UNDEFINED)
++                r.format = actual;
++            else if (src.description.usage & FFX_API_RESOURCE_USAGE_DEPTHTARGET)
++            {
++                const bool stencil = (src.description.usage & FFX_API_RESOURCE_USAGE_STENCILTARGET) != 0;
++                if (r.format == VK_FORMAT_R32_UINT)
++                    r.format = stencil ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_X8_D24_UNORM_PACK32;
++                else if (r.format == VK_FORMAT_R32_SFLOAT)
++                    r.format = stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
++                else return false;
++            }
++            if (r.format != VK_FORMAT_D24_UNORM_S8_UINT && r.format != VK_FORMAT_X8_D24_UNORM_PACK32 &&
++                r.format != VK_FORMAT_D32_SFLOAT && r.format != VK_FORMAT_D32_SFLOAT_S8_UINT &&
++                r.format != VK_FORMAT_R32_SFLOAT) return false;
++            static thread_local VkFormat last = VK_FORMAT_UNDEFINED;
++            if (last != r.format)
++            {
++                LOG_DEBUG("VK31 depth ffx={} usage={} image={} copy={}", uint32_t(src.description.format),
++                          uint32_t(src.description.usage), int(actual), int(r.format));
++                last = r.format;
++            }
++        }
++        r.width = width;
++        r.height = height;
++        r.imageWidth = src.description.width;
++        r.imageHeight = src.description.height;
++        r.cmdBuffer = (VkCommandBuffer)d.commandList;
++        return r.image && r.layout != VK_IMAGE_LAYOUT_UNDEFINED && r.format != VK_FORMAT_UNDEFINED &&
++               width <= r.imageWidth && height <= r.imageHeight && fg.SetResource(&r);
++    };
++    const bool valid = input(d.motionVectors, FG_ResourceType::Velocity, full ? w : d.renderSize.width,
++                             full ? h : d.renderSize.height) &&
++                       input(d.depth, FG_ResourceType::Depth, d.renderSize.width, d.renderSize.height);
++    if (!valid) LOG_DEBUG("Vulkan FSR inputs unavailable, depth={} velocity={}", d.depth.state, d.motionVectors.state);
++    return valid;
++}
+ }
+ 
+ ffxReturnCode_t ffxCreateContext_Vk(ffxContext* context, ffxCreateContextDescHeader* desc,
+-                                    const ffxAllocationCallbacks* memCb)
+-{
+-    if (desc == nullptr)
+-        return FFX_API_RETURN_ERROR_PARAMETER;
+-
+-    LOG_DEBUG("type: {:X}", desc->type);
+-
+-    bool upscaleContext = false;
+-    ffxApiHeader* header = desc;
+-    ffxCreateContextDescUpscale* createDesc = nullptr;
+-
+-    do
+-    {
+-        if (header->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
+-        {
+-            upscaleContext = true;
+-            createDesc = (ffxCreateContextDescUpscale*) header;
+-        }
+-        else if (header->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK)
+-        {
+-            auto backendDesc = (ffxCreateBackendVKDesc*) header;
+-            _vkDevice = backendDesc->vkDevice;
+-            _vkPhysicalDevice = backendDesc->vkPhysicalDevice;
+-            _vkDeviceProcAddress = backendDesc->vkDeviceProcAddr;
+-        }
+-
+-        header = header->pNext;
+-
+-    } while (header != nullptr);
+-
+-    if (!upscaleContext || Config::Instance()->EnableHotSwapping.value_or_default())
+-    {
+-        auto ffxApiResult = FfxApiProxy::VULKAN_CreateContext()(context, desc, memCb);
+-
+-        LOG_DEBUG("Vulkan_CreateContext result: {:X} ({}), context: {:X}", (UINT) ffxApiResult,
+-                  FfxApiProxy::ReturnCodeToString(ffxApiResult), (size_t) *context);
+-
+-        if (!upscaleContext)
+-            return ffxApiResult;
+-    }
+-
+-    if (!State::Instance().nvngxVkInited)
+-    {
+-        NVSDK_NGX_FeatureCommonInfo fcInfo {};
+-        auto exePath = Util::ExePath().remove_filename();
+-
+-        auto nvResult = NVSDK_NGX_VULKAN_Init_ProjectID_Ext(
+-            OPTI_GUID, State::Instance().NVNGX_Engine, OPTI_VERSION, exePath.c_str(), State::Instance().VulkanInstance,
+-            _vkPhysicalDevice, _vkDevice, vkGetInstanceProcAddr, _vkDeviceProcAddress, State::Instance().NVNGX_Version,
+-            &fcInfo);
+-
+-        if (nvResult != NVSDK_NGX_Result_Success)
+-            return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+-
+-        _nvnxgInited = true;
+-    }
+-
+-    if (!Config::Instance()->EnableHotSwapping.value_or_default())
+-    {
+-        *context = (ffxContext) ++_contextCounter;
+-        LOG_INFO("Custom context index:{}", _contextCounter);
+-    }
+-
+-    NVSDK_NGX_Parameter* params = nullptr;
+-
+-    if (NVSDK_NGX_VULKAN_GetCapabilityParameters(&params) != NVSDK_NGX_Result_Success)
+-        return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+-
+-    _nvParams[*context] = params;
+-
+-    ffxCreateContextDescUpscale ccd {};
+-    ccd.flags = createDesc->flags;
+-    ccd.maxRenderSize = createDesc->maxRenderSize;
+-    ccd.maxUpscaleSize = createDesc->maxUpscaleSize;
+-    _initParams[*context] = ccd;
+-
+-    LOG_INFO("context created: {:X}", (size_t) *context);
+-
+-    return FFX_API_RETURN_OK;
+-}
+-
+-ffxReturnCode_t ffxDestroyContext_Vk(ffxContext* context, const ffxAllocationCallbacks* memCb)
+-{
+-    LOG_DEBUG("");
+-
+-    if (context == nullptr || *context == nullptr)
+-        return FFX_API_RETURN_OK;
+-
+-    LOG_DEBUG("context: {:X}", (size_t) *context);
+-
+-    bool upscalerContext =
+-        _contexts.contains(*context) || _initParams.contains(*context) || _nvParams.contains(*context);
+-
+-    if (_contexts.contains(*context))
+-        NVSDK_NGX_VULKAN_ReleaseFeature(_contexts[*context]);
+-
+-    _contexts.erase(*context);
+-    _nvParams.erase(*context);
+-    _initParams.erase(*context);
+-
+-    if (upscalerContext && !Config::Instance()->EnableHotSwapping.value_or_default())
+-        return FFX_API_RETURN_OK;
+-
+-    if (!State::Instance().isShuttingDown && upscalerContext &&
+-        Config::Instance()->EnableHotSwapping.value_or_default())
+-    {
+-        auto cdResult = FfxApiProxy::VULKAN_DestroyContext()(context, memCb);
+-        LOG_INFO("result: {:X}", (UINT) cdResult);
+-        return FFX_API_RETURN_OK;
+-    }
+-
+-    auto cdResult = FfxApiProxy::VULKAN_DestroyContext()(context, memCb);
+-    LOG_INFO("result: {:X}", (UINT) cdResult);
+-    return cdResult;
++                                    const ffxAllocationCallbacks* mem)
++{
++    if (!context || !desc) return FFX_API_RETURN_ERROR_PARAMETER;
++    const auto result = FfxApiProxy::GameVk().CreateContext(context, desc, mem);
++    if (result == FFX_API_RETURN_OK && *context && desc->type == FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE)
++    {
++        const auto& d = *reinterpret_cast<const ffxCreateContextDescUpscale*>(desc);
++        std::scoped_lock lock(contextLock);
++        contexts[*context] = { uint32_t(d.flags), d.maxUpscaleSize.width, d.maxUpscaleSize.height };
++        LOG_INFO("BeamNG native Vulkan FSR {}x{} flags={:X}", d.maxUpscaleSize.width, d.maxUpscaleSize.height, d.flags);
++    }
++    return result;
++}
++
++ffxReturnCode_t ffxDestroyContext_Vk(ffxContext* context, const ffxAllocationCallbacks* mem)
++{
++    if (!context || !*context) return FFX_API_RETURN_OK;
++    {
++        std::scoped_lock lock(contextLock);
++        contexts.erase(*context);
++    }
++    return FfxApiProxy::GameVk().DestroyContext(context, mem);
+ }
+ 
+ ffxReturnCode_t ffxConfigure_Vk(ffxContext* context, const ffxConfigureDescHeader* desc)
+ {
+-    if (desc == nullptr)
+-        return FFX_API_RETURN_ERROR_PARAMETER;
+-
+-    LOG_DEBUG("type: {:X}", desc->type);
+-
+-    if (desc->type == FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE)
+-    {
+-        auto kvDesc = (ffxConfigureDescUpscaleKeyValue*) desc;
+-
+-        LOG_DEBUG("key: {}, value: {}, ptr: {:X}", magic_enum::enum_name((FfxApiConfigureUpscaleKey) kvDesc->key),
+-                  kvDesc->u64, (size_t) kvDesc->ptr);
+-
+-        if (!Config::Instance()->EnableHotSwapping.value_or_default())
+-            return FFX_API_RETURN_OK;
+-    }
+-
+-    if (desc->type > FFX_API_EFFECT_ID_FRAMEGENERATION && desc->type < 0x00050000u)
+-    {
+-        LOG_DEBUG("FG dispatch, redirecting to real FfxApi");
+-        return FfxApiProxy::VULKAN_Configure()(context, desc);
+-    }
+-
+-    if (Config::Instance()->EnableHotSwapping.value_or_default())
+-        return FfxApiProxy::VULKAN_Configure()(context, desc);
+-
+-    return FFX_API_RETURN_OK;
++    return FfxApiProxy::GameVk().Configure(context, desc);
+ }
+ 
+ ffxReturnCode_t ffxQuery_Vk(ffxContext* context, ffxQueryDescHeader* desc)
+ {
+-    LOG_DEBUG("");
+-
+-    if (desc == nullptr)
+-        return FFX_API_RETURN_ERROR_PARAMETER;
+-
+-    LOG_DEBUG("type: {:X}", desc->type);
+-
+-    auto type = FfxApiProxy::GetIndirectType(desc);
+-    if (type == FFXStructType::SwapchainVulkan || type == FFXStructType::FG)
+-    {
+-        LOG_DEBUG("FG dispatch, redirecting to real FfxApi");
+-        return FfxApiProxy::VULKAN_Query()(context, desc);
+-    }
+-
+-    if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE)
+-    {
+-        auto ratioDesc = (ffxQueryDescUpscaleGetRenderResolutionFromQualityMode*) desc;
+-        auto ratio = GetQualityOverrideRatioFfx(ratioDesc->qualityMode).value_or(qualityRatios[ratioDesc->qualityMode]);
+-
+-        if (ratioDesc->pOutRenderHeight != nullptr)
+-            *ratioDesc->pOutRenderHeight = (uint32_t) (ratioDesc->displayHeight / ratio);
+-
+-        if (ratioDesc->pOutRenderWidth != nullptr)
+-            *ratioDesc->pOutRenderWidth = (uint32_t) (ratioDesc->displayWidth / ratio);
+-
+-        if (ratioDesc->pOutRenderWidth != nullptr && ratioDesc->pOutRenderHeight != nullptr)
+-            LOG_DEBUG("Quality mode: {}, Render resolution: {}x{}", ratioDesc->qualityMode, *ratioDesc->pOutRenderWidth,
+-                      *ratioDesc->pOutRenderHeight);
+-        else
+-            LOG_WARN("Quality mode: {}, pOutRenderWidth or pOutRenderHeight is null!", ratioDesc->qualityMode);
+-
+-        return FFX_API_RETURN_OK;
+-    }
+-    else if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE)
+-    {
+-        auto scaleDesc = (ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode*) desc;
+-        *scaleDesc->pOutUpscaleRatio = GetQualityOverrideRatioFfx((FfxApiUpscaleQualityMode) scaleDesc->qualityMode)
+-                                           .value_or(qualityRatios[scaleDesc->qualityMode]);
+-
+-        LOG_DEBUG("Quality mode: {}, Upscale ratio: {}", scaleDesc->qualityMode, *scaleDesc->pOutUpscaleRatio);
+-
+-        return FFX_API_RETURN_OK;
+-    }
+-    else if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT)
+-    {
+-        // Take output scaling into account
+-        auto jitterPhaseDesc = (ffxQueryDescUpscaleGetJitterPhaseCount*) desc;
+-
+-        if (jitterPhaseDesc && State::Instance().currentFeature)
+-        {
+-            jitterPhaseDesc->displayWidth = State::Instance().currentFeature->TargetWidth();
+-            jitterPhaseDesc->renderWidth = State::Instance().currentFeature->RenderWidth();
+-        }
+-
+-        if (!Config::Instance()->EnableHotSwapping.value_or_default())
+-        {
+-            float ratio = (float) jitterPhaseDesc->displayWidth / (float) jitterPhaseDesc->renderWidth;
+-            *jitterPhaseDesc->pOutPhaseCount = static_cast<int32_t>(ceil(ratio * ratio * 8.0f)); // ceil(8*n^2)
+-            LOG_DEBUG("Render resolution: {}, Display resolution: {}, Ratio: {}, Jitter phase count: {}",
+-                      jitterPhaseDesc->renderWidth, jitterPhaseDesc->displayWidth, ratio,
+-                      *jitterPhaseDesc->pOutPhaseCount);
+-
+-            return FFX_API_RETURN_OK;
+-        }
+-    }
+-    else if (desc->type == FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION)
+-    {
+-        auto providerDesc = (ffxQueryGetProviderVersion*) desc;
+-        feature_version ver = {};
+-
+-        if (type == FFXStructType::SwapchainVulkan || type == FFXStructType::FG)
+-        {
+-            ver = FfxApiProxy::VersionVk();
+-
+-            providerDesc->versionId =
+-                0xF600'0000ui64 << 32u << 32 | (((ver.major << 22) | (ver.minor << 12) | ver.patch) & 0xFFFFFFFF);
+-        }
+-        else if (type == FFXStructType::Upscaling)
+-        {
+-            ver = FfxApiProxy::VersionVk();
+-
+-            providerDesc->versionId =
+-                0xF5A5'CA1Eui64 << 32 | (((ver.major << 22) | (ver.minor << 12) | ver.patch) & 0xFFFFFFFF);
+-        }
+-        else
+-        {
+-            ver = FfxApiProxy::VersionVk();
+-
+-            providerDesc->versionId = (((ver.major << 22) | (ver.minor << 12) | ver.patch) & 0xFFFFFFFF);
+-        }
+-
+-        auto verName = std::format("{}.{}.{}", ver.major, ver.minor, ver.patch);
+-        providerDesc->versionName = _strdup(verName.c_str());
+-
+-        return FFX_API_RETURN_OK;
+-    }
+-    else if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET)
+-    {
+-        auto joDesc = (ffxQueryDescUpscaleGetJitterOffset*) desc;
+-
+-        if (ffxGetJitterOffsetLocal(joDesc->pOutX, joDesc->pOutY, joDesc->index, joDesc->phaseCount))
+-        {
+-            LOG_DEBUG("Jitter offset: ({}, {})", *joDesc->pOutX, *joDesc->pOutY);
+-            return FFX_API_RETURN_OK;
+-        }
+-
+-        if (joDesc->pOutX != nullptr)
+-            *joDesc->pOutX = 0.0f;
+-
+-        if (joDesc->pOutY != nullptr)
+-            *joDesc->pOutY = 0.0f;
+-
+-        LOG_DEBUG("Jitter offset: (0.0, 0.0)");
+-
+-        return FFX_API_RETURN_OK;
+-    }
+-
+-    if (context != nullptr && _contexts.contains(*context) && !Config::Instance()->EnableHotSwapping.value_or_default())
+-    {
+-        LOG_INFO("Hot swapping disabled, ignoring upscaler query");
+-        return FFX_API_RETURN_OK;
+-    }
+-
+-    // Need to redirect base queries to real FfxApi
+-    if (Config::Instance()->EnableHotSwapping.value_or_default() ||
+-        FfxApiProxy::GetType(desc->type) == FFXStructType::General)
+-    {
+-        return FfxApiProxy::VULKAN_Query()(context, desc);
+-    }
+-
+-    return FFX_API_RETURN_OK;
++    return FfxApiProxy::GameVk().Query(context, desc);
+ }
+ 
+ ffxReturnCode_t ffxDispatch_Vk(ffxContext* context, ffxDispatchDescHeader* desc)
+ {
+-    if (desc == nullptr || context == nullptr)
+-        return FFX_API_RETURN_ERROR_PARAMETER;
+-
+-    LOG_DEBUG("context: {:X}, type: {:X}", (size_t) *context, desc->type);
+-
+-    auto type = FfxApiProxy::GetType(desc->type);
+-    if (type == FFXStructType::SwapchainVulkan || type == FFXStructType::FG)
+-    {
+-        LOG_DEBUG("FG dispatch, redirecting to real FfxApi");
+-        return FfxApiProxy::VULKAN_Dispatch()(context, desc);
+-    }
+-
+-    // Skip OptiScaler stuff
+-    if (Config::Instance()->EnableHotSwapping.value_or_default() &&
+-        !Config::Instance()->UseFfxInputs.value_or_default())
+-        return FfxApiProxy::VULKAN_Dispatch()(context, desc);
+-
+-    if (context == nullptr || !_initParams.contains(*context))
+-    {
+-        LOG_INFO("Not in _contexts");
+-        return FfxApiProxy::VULKAN_Dispatch()(context, desc);
+-    }
+-
+-    ffxApiHeader* header = desc;
+-    ffxDispatchDescUpscale* dispatchDesc = nullptr;
+-    bool rmDesc = false;
+-
+-    // WORKAROUND: Doom TDA sends non-nullptr pNext
+-    // For now we are assuming dispatch is called with only one desc
+-    if (header->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE)
+-    {
+-        dispatchDesc = (ffxDispatchDescUpscale*) header;
+-    }
+-    else if (!Config::Instance()->EnableHotSwapping.value_or_default() &&
+-             header->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK)
+-    {
+-        return FFX_API_RETURN_OK;
+-    }
+-
+-    if (dispatchDesc == nullptr)
+-    {
+-        LOG_INFO("dispatchDesc == nullptr, desc type: {:X}", desc->type);
+-        return FfxApiProxy::VULKAN_Dispatch()(context, desc);
+-    }
+-
+-    if (dispatchDesc->commandList == nullptr)
+-    {
+-        LOG_ERROR("dispatchDesc->commandList == nullptr !!!");
+-        return FfxApiProxy::VULKAN_Dispatch()(context, desc);
+-    }
+-
+-    // If not in contexts list create and add context
+-    auto contextId = (size_t) *context;
+-    if (!_contexts.contains(*context) && _initParams.contains(*context) && !CreateDLSSContext(*context, dispatchDesc))
+-    {
+-        LOG_DEBUG("!_contexts.contains(*context) && _initParams.contains(*context) && !CreateDLSSContext(*context, "
+-                  "dispatchDesc)");
+-        return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+-    }
+-
+-    NVSDK_NGX_Parameter* params = _nvParams[*context];
+-    NVSDK_NGX_Handle* handle = _contexts[*context];
+-
+-    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, dispatchDesc->jitterOffset.x);
+-    params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, dispatchDesc->jitterOffset.y);
+-    params->Set(NVSDK_NGX_Parameter_MV_Scale_X, dispatchDesc->motionVectorScale.x);
+-    params->Set(NVSDK_NGX_Parameter_MV_Scale_Y, dispatchDesc->motionVectorScale.y);
+-    params->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, 1.0);
+-    params->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, dispatchDesc->preExposure);
+-    params->Set(NVSDK_NGX_Parameter_Reset, dispatchDesc->reset ? 1 : 0);
+-    params->Set(NVSDK_NGX_Parameter_Width, dispatchDesc->renderSize.width);
+-    params->Set(NVSDK_NGX_Parameter_Height, dispatchDesc->renderSize.height);
+-    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, dispatchDesc->renderSize.width);
+-    params->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, dispatchDesc->renderSize.height);
+-
+-    // Clear last frames image views
+-    LOG_DEBUG("Clear last frames image views");
+-    if (depthImageView != nullptr)
+-        vkDestroyImageView(_vkDevice, depthImageView, nullptr);
+-
+-    if (expImageView != nullptr)
+-        vkDestroyImageView(_vkDevice, expImageView, nullptr);
+-
+-    if (biasImageView != nullptr)
+-        vkDestroyImageView(_vkDevice, biasImageView, nullptr);
+-
+-    if (colorImageView != nullptr)
+-        vkDestroyImageView(_vkDevice, colorImageView, nullptr);
+-
+-    if (mvImageView != nullptr)
+-        vkDestroyImageView(_vkDevice, mvImageView, nullptr);
+-
+-    if (outputImageView != nullptr)
+-        vkDestroyImageView(_vkDevice, outputImageView, nullptr);
+-
+-    if (fsrReactiveView != nullptr)
+-        vkDestroyImageView(_vkDevice, fsrReactiveView, nullptr);
+-
+-    if (fsrTransparencyView != nullptr)
+-        vkDestroyImageView(_vkDevice, fsrTransparencyView, nullptr);
+-
+-    // generate new ones with nvidia resource infos
+-    if (dispatchDesc->depth.resource == nullptr || !CreateIVandNVRes(dispatchDesc->depth, &depthImageView, &depthNVRes))
+-    {
+-        LOG_ERROR("Depth error!");
+-        return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+-    }
+-    else
+-    {
+-        params->Set(NVSDK_NGX_Parameter_Depth, &depthNVRes);
+-    }
+-
+-    if (dispatchDesc->exposure.resource != nullptr &&
+-        CreateIVandNVRes(dispatchDesc->exposure, &expImageView, &expNVRes))
+-    {
+-        params->Set(NVSDK_NGX_Parameter_ExposureTexture, &expNVRes);
+-    }
+-
+-    if (dispatchDesc->reactive.resource != nullptr &&
+-        CreateIVandNVRes(dispatchDesc->reactive, &biasImageView, &biasNVRes))
+-    {
+-        params->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, &biasNVRes);
+-    }
+-
+-    if (dispatchDesc->color.resource == nullptr || !CreateIVandNVRes(dispatchDesc->color, &colorImageView, &colorNVRes))
+-    {
+-        LOG_ERROR("Color error!");
+-        return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+-    }
+-    else
+-    {
+-        params->Set(NVSDK_NGX_Parameter_Color, &colorNVRes);
+-    }
+-
+-    if (dispatchDesc->motionVectors.resource == nullptr ||
+-        !CreateIVandNVRes(dispatchDesc->motionVectors, &mvImageView, &mvNVRes))
+-    {
+-        LOG_ERROR("Motion Vectors error!");
+-        return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+-    }
+-    else
+-    {
+-        params->Set(NVSDK_NGX_Parameter_MotionVectors, &mvNVRes);
+-    }
+-
+-    if (dispatchDesc->output.resource == nullptr ||
+-        !CreateIVandNVRes(dispatchDesc->output, &outputImageView, &outputNVRes))
+-    {
+-        LOG_ERROR("Output error!");
+-        return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+-    }
+-    else
+-    {
+-        params->Set(NVSDK_NGX_Parameter_Output, &outputNVRes);
+-    }
+-
+-    if (dispatchDesc->transparencyAndComposition.resource != nullptr &&
+-        CreateIVandNVRes(dispatchDesc->transparencyAndComposition, &fsrTransparencyView, &fsrTransparencyNVRes))
+-    {
+-        params->Set("FSR.transparencyAndComposition", &fsrTransparencyNVRes);
+-    }
+-
+-    if (dispatchDesc->reactive.resource != nullptr &&
+-        CreateIVandNVRes(dispatchDesc->reactive, &fsrReactiveView, &fsrReactiveNVRes))
+-    {
+-        params->Set("FSR.reactive", &fsrReactiveNVRes);
+-    }
+-
+-    params->Set("FSR.cameraNear", dispatchDesc->cameraNear);
+-    params->Set("FSR.cameraFar", dispatchDesc->cameraFar);
+-    params->Set("FSR.cameraFovAngleVertical", dispatchDesc->cameraFovAngleVertical);
+-    params->Set("FSR.frameTimeDelta", dispatchDesc->frameTimeDelta);
+-    params->Set("FSR.viewSpaceToMetersFactor", dispatchDesc->viewSpaceToMetersFactor);
+-    params->Set(NVSDK_NGX_Parameter_Sharpness, dispatchDesc->sharpness);
+-
+-    LOG_DEBUG("handle: {:X}, internalResolution: {}x{}", handle->Id, dispatchDesc->renderSize.width,
+-              dispatchDesc->renderSize.height);
+-
+-    State::Instance().setInputApiName = ApiUpscalerInput::FFX_VK;
+-
+-    auto evalResult =
+-        NVSDK_NGX_VULKAN_EvaluateFeature((VkCommandBuffer) dispatchDesc->commandList, handle, params, nullptr);
+-
+-    if (evalResult == NVSDK_NGX_Result_Success)
+-        return FFX_API_RETURN_OK;
+-
+-    LOG_ERROR("evalResult: {:X}", (UINT) evalResult);
+-    return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+-}
++    if (!context || !desc) return FFX_API_RETURN_ERROR_PARAMETER;
++    std::optional<UpscaleInfo> init;
++    if (desc->type == FFX_API_DISPATCH_DESC_TYPE_UPSCALE)
++    {
++        std::scoped_lock lock(contextLock);
++        if (auto it = contexts.find(*context); it != contexts.end()) init = it->second;
++    }
++    auto* fg = State::Instance().currentVkFG;
++    auto* d = reinterpret_cast<const ffxDispatchDescUpscale*>(desc);
++    const bool captured = init && fg && Capture(*fg, *init, *d);
++    const auto result = FfxApiProxy::GameVk().Dispatch(context, desc);
++    if (captured && result == FFX_API_RETURN_OK) Hudfix_Vk::UpscaleEnd((VkCommandBuffer)d->commandList);
++    return result;
++}
+diff --git a/FrameGenNGEngine/proxies/FfxApi_Proxy.h b/FrameGenNGEngine/proxies/FfxApi_Proxy.h
+--- a/FrameGenNGEngine/proxies/FfxApi_Proxy.h
++++ b/FrameGenNGEngine/proxies/FfxApi_Proxy.h
+@@ -1772,6 +1772,8 @@
+         return main_vk.version;
+     }
+ 
++    // Use the original Vulkan provider for each game context, including queries and destruction.
++    static const FfxModule& GameVk() { return main_vk_hooked; }
+     static PfnFfxCreateContext VULKAN_CreateContext() { return main_vk.CreateContext; }
+     static PfnFfxDestroyContext VULKAN_DestroyContext() { return main_vk.DestroyContext; }
+     static PfnFfxConfigure VULKAN_Configure() { return main_vk.Configure; }
+diff --git a/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp b/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp
+--- a/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp
++++ b/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp
+@@ -312,6 +312,9 @@
+     }
+ 
+     auto aspect = AspectMask(resource.format);
++    // Transition the whole depth/stencil image but copy only the sampled plane.
++    if (resource.type == FG_ResourceType::Depth && (aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
++        aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+ 
+     ImageBarrier(cmdBuffer, resource.image, resource.format, resource.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+     ImageBarrier(cmdBuffer, copy.image, copy.format, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+diff --git a/FrameGenNGEngine/framegen/IFGFeature_Vk.h b/FrameGenNGEngine/framegen/IFGFeature_Vk.h
+--- a/FrameGenNGEngine/framegen/IFGFeature_Vk.h
++++ b/FrameGenNGEngine/framegen/IFGFeature_Vk.h
+@@ -21,6 +21,7 @@
+     VkCommandBuffer cmdBuffer = VK_NULL_HANDLE;
+     FG_ResourceValidity validity = FG_ResourceValidity::ValidNow;
+     int frameIndex = -1;
++    uint64_t beamPass = 0; // Same render pass for the pre-UI scene and CEF alpha.
+ };
+ 
+ class IFGFeature_Vk : public virtual IFGFeature
+diff --git a/FrameGenNGEngine/framegen/ffx/BeamRepairVk.h b/FrameGenNGEngine/framegen/ffx/BeamRepairVk.h
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/framegen/ffx/BeamRepairVk.h
+@@ -0,0 +1,167 @@
++#pragma once
++#include "BeamMotionVk.hlsl.h"
++#include "BeamSceneVk.hlsl.h"
++
++// One scratch buffer, ordered on the SDK's game queue. Never read and
++// write the same image in a shader. BGRA8 and FP16 retain their encoding.
++struct BeamRepairVk
++{
++    struct Params
++    {
++        uint32_t width, height, renderWidth, renderHeight;
++        float x, y;
++        uint32_t ui, format;
++    };
++    static_assert(sizeof(Params) == 32);
++    VkDevice device {};
++    VkBuffer scratch {};
++    VkDeviceMemory memory {};
++    VkDescriptorSetLayout bindings {};
++    VkPipelineLayout layout {};
++    VkDescriptorPool pool {};
++    VkPipeline motion {}, scene {};
++    VkDescriptorSet sets[2 * BUFFER_COUNT] {};
++    VkDeviceSize capacity {};
++    bool ready = false;
++
++    template<size_t N>
++    bool Pipeline(const uint32_t (&code)[N], VkPipeline& target)
++    {
++        VkShaderModuleCreateInfo module { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
++        module.codeSize = sizeof(code);
++        module.pCode = code;
++        VkShaderModule shader {};
++        if (vkCreateShaderModule(device, &module, nullptr, &shader) != VK_SUCCESS) return false;
++        VkComputePipelineCreateInfo info { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
++        info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++        info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++        info.stage.module = shader;
++        info.stage.pName = "CSMain";
++        info.layout = layout;
++        auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &target);
++        vkDestroyShaderModule(device, shader, nullptr);
++        return result == VK_SUCCESS;
++    }
++
++    bool Init(VkDevice dev, VkPhysicalDevice physical, VkDeviceSize bytes)
++    {
++        if (device) return ready && bytes <= capacity;
++        device = dev;
++        capacity = bytes;
++        VkPhysicalDeviceProperties props {};
++        vkGetPhysicalDeviceProperties(physical, &props);
++        if (bytes > props.limits.maxStorageBufferRange) return false;
++        VkBufferCreateInfo buffer { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
++        buffer.size = bytes;
++        buffer.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++        if (vkCreateBuffer(device, &buffer, nullptr, &scratch) != VK_SUCCESS) return false;
++        VkMemoryRequirements req {};
++        vkGetBufferMemoryRequirements(device, scratch, &req);
++        VkPhysicalDeviceMemoryProperties types {};
++        vkGetPhysicalDeviceMemoryProperties(physical, &types);
++        VkMemoryAllocateInfo alloc { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
++        alloc.allocationSize = req.size;
++        for (; alloc.memoryTypeIndex < types.memoryTypeCount; ++alloc.memoryTypeIndex)
++            if ((req.memoryTypeBits & (1u << alloc.memoryTypeIndex)) &&
++                (types.memoryTypes[alloc.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) break;
++        if (alloc.memoryTypeIndex == types.memoryTypeCount ||
++            vkAllocateMemory(device, &alloc, nullptr, &memory) != VK_SUCCESS ||
++            vkBindBufferMemory(device, scratch, memory, 0) != VK_SUCCESS) return false;
++
++        VkDescriptorSetLayoutBinding entries[8] {};
++        for (uint32_t i = 0; i < 8; ++i)
++            entries[i] = { i, i == 7 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
++                           1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
++        VkDescriptorSetLayoutCreateInfo desc { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
++        desc.bindingCount = 8;
++        desc.pBindings = entries;
++        if (vkCreateDescriptorSetLayout(device, &desc, nullptr, &bindings) != VK_SUCCESS) return false;
++        VkPushConstantRange range { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Params) };
++        VkPipelineLayoutCreateInfo pipeline { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
++        pipeline.setLayoutCount = 1;
++        pipeline.pSetLayouts = &bindings;
++        pipeline.pushConstantRangeCount = 1;
++        pipeline.pPushConstantRanges = &range;
++        if (vkCreatePipelineLayout(device, &pipeline, nullptr, &layout) != VK_SUCCESS) return false;
++        constexpr uint32_t count = 2 * BUFFER_COUNT;
++        VkDescriptorPoolSize sizes[] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, count * 7 },
++                                         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count } };
++        VkDescriptorPoolCreateInfo poolInfo { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
++        poolInfo.maxSets = count;
++        poolInfo.poolSizeCount = 2;
++        poolInfo.pPoolSizes = sizes;
++        if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &pool) != VK_SUCCESS) return false;
++        VkDescriptorSetLayout layouts[count];
++        std::fill_n(layouts, count, bindings);
++        VkDescriptorSetAllocateInfo setsInfo { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
++        setsInfo.descriptorPool = pool;
++        setsInfo.pSetLayouts = layouts;
++        setsInfo.descriptorSetCount = count;
++        ready = vkAllocateDescriptorSets(device, &setsInfo, sets) == VK_SUCCESS &&
++                Pipeline(BeamMotionVk, motion) && Pipeline(BeamSceneVk, scene);
++        return ready;
++    }
++
++    // All sampled images enter in SHADER_READ_ONLY_OPTIMAL; the caller
++    // transitions the destination from read to transfer after this dispatch.
++    void Run(VkCommandBuffer cmd, uint32_t slot, bool pre, const Params& params,
++             const std::array<VkImageView, 7>& views)
++    {
++        VkDescriptorSet set = sets[slot * 2 + (pre ? 0 : 1)];
++        VkDescriptorImageInfo images[7] {};
++        VkWriteDescriptorSet writes[8] {};
++        VkDescriptorBufferInfo buf { scratch, 0, capacity };
++        for (uint32_t i = 0; i < 8; ++i)
++        {
++            auto& w = writes[i];
++            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++            w.dstSet = set;
++            w.dstBinding = i;
++            w.descriptorCount = 1;
++            w.descriptorType = i == 7 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++            if (i == 7) w.pBufferInfo = &buf;
++            else
++            {
++                images[i].imageView = views[i];
++                images[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++                w.pImageInfo = &images[i];
++            }
++        }
++        vkUpdateDescriptorSets(device, 8, writes, 0, nullptr);
++        VkMemoryBarrier barrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
++        barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++                             0, 1, &barrier, 0, nullptr, 0, nullptr);
++        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pre ? motion : scene);
++        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
++        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), &params);
++        const uint32_t group = pre ? 16 : 8;
++        vkCmdDispatch(cmd, (params.width + group - 1) / group, (params.height + group - 1) / group, 1);
++        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
++        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             0, 1, &barrier, 0, nullptr, 0, nullptr);
++    }
++
++    void Copy(VkCommandBuffer cmd, VkImage image, uint32_t w, uint32_t h)
++    {
++        VkBufferImageCopy copy {};
++        copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
++        copy.imageExtent = { w, h, 1 };
++        vkCmdCopyBufferToImage(cmd, scratch, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
++    }
++
++    void Release()
++    {
++        if (!device) return;
++        vkDestroyPipeline(device, motion, nullptr);
++        vkDestroyPipeline(device, scene, nullptr);
++        vkDestroyDescriptorPool(device, pool, nullptr);
++        vkDestroyPipelineLayout(device, layout, nullptr);
++        vkDestroyDescriptorSetLayout(device, bindings, nullptr);
++        vkDestroyBuffer(device, scratch, nullptr);
++        vkFreeMemory(device, memory, nullptr);
++        *this = {};
++    }
++};
+diff --git a/FrameGenNGEngine/framegen/ffx/BeamCaptureVk.h b/FrameGenNGEngine/framegen/ffx/BeamCaptureVk.h
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/framegen/ffx/BeamCaptureVk.h
+@@ -0,0 +1,104 @@
++#pragma once
++#include <fstream>
++#include <filesystem>
++#include <Util.h>
++
++// Raw Vulkan readback. Only requested by the foreground game with advanced
++// diagnostics enabled. Consume on the following repair fence, never a queue stall.
++struct BeamCaptureVk
++{
++    VkBuffer buffer {};
++    VkDeviceMemory memory {};
++    VkDeviceSize size {};
++    int slot = -1;
++    bool down = false;
++    bool armed = false;
++    unsigned next = 0;
++    std::string header;
++
++    void Poll()
++    {
++        if (!spdlog::default_logger()->should_log(spdlog::level::debug)) return;
++        bool pressed = (GetAsyncKeyState(VK_CONTROL) & GetAsyncKeyState(VK_SHIFT) &
++                        GetAsyncKeyState(VK_F9) & 0x8000) != 0;
++        if (pressed && !down && !buffer)
++        {
++            DWORD pid = 0;
++            GetWindowThreadProcessId(GetForegroundWindow(), &pid);
++            armed = pid == GetCurrentProcessId();
++        }
++        down = pressed;
++    }
++
++    void Clear(VkDevice device)
++    {
++        if (buffer) vkDestroyBuffer(device,buffer,nullptr);
++        if (memory) vkFreeMemory(device,memory,nullptr);
++        buffer = {};
++        memory = {};
++        size = 0;
++        slot = -1;
++    }
++
++    bool Start(VkDevice device,VkPhysicalDevice physical,VkDeviceSize bytes,int index)
++    {
++        if (!armed || buffer) return false;
++        armed = false;
++        if (bytes > 192ull * 1024 * 1024) return false;
++        VkBufferCreateInfo info {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++        info.size = bytes;
++        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        if (vkCreateBuffer(device,&info,nullptr,&buffer) != VK_SUCCESS) return false;
++        VkMemoryRequirements req {};
++        vkGetBufferMemoryRequirements(device,buffer,&req);
++        VkPhysicalDeviceMemoryProperties types {};
++        vkGetPhysicalDeviceMemoryProperties(physical,&types);
++        constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        for (uint32_t m=0;m<types.memoryTypeCount;++m)
++        {
++            if (!(req.memoryTypeBits & (1u<<m)) || (types.memoryTypes[m].propertyFlags & flags) != flags) continue;
++            VkMemoryAllocateInfo alloc {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++            alloc.allocationSize = req.size;
++            alloc.memoryTypeIndex = m;
++            if (vkAllocateMemory(device,&alloc,nullptr,&memory) != VK_SUCCESS) continue;
++            if (vkBindBufferMemory(device,buffer,memory,0) == VK_SUCCESS)
++            {
++                slot = index;
++                size = bytes;
++                return true;
++            }
++            break;
++        }
++        Clear(device);
++        return false;
++    }
++
++    void Finish(VkDevice device, const VkFence* fences)
++    {
++        if (slot < 0 || !fences[slot] || vkGetFenceStatus(device,fences[slot]) != VK_SUCCESS) return;
++        void* data = nullptr;
++        if (vkMapMemory(device,memory,0,size,0,&data) == VK_SUCCESS)
++        {
++            try
++            {
++                const auto dir = Util::ExePath().parent_path() / L"FrameGenNG" / L"logs";
++                std::filesystem::create_directories(dir);
++                const auto name = next ? std::format("fsr-capture-{}.bin", next+1) : std::string("fsr-capture.bin");
++                const auto temp = dir / "fsr-vk.partial";
++                std::ofstream out(temp, std::ios::binary | std::ios::trunc);
++                out << header << '\n';
++                out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
++                out.close();
++                if (out && MoveFileExW(temp.c_str(),(dir/name).c_str(),MOVEFILE_REPLACE_EXISTING))
++                {
++                    LOG_INFO("VK29 capture saved {} {}", name,header);
++                    next = (next+1)%4;
++                }
++                else LOG_WARN("VK29 cannot save capture");
++            }
++            catch (...) { LOG_WARN("VK29 capture export failed"); }
++            vkUnmapMemory(device,memory);
++        }
++        Clear(device);
++    }
++};
+diff --git a/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.h b/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.h
+--- a/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.h
++++ b/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.h
+@@ -2,6 +2,8 @@
+ #include "SysUtils.h"
+ #include <framegen/IFGFeature_Vk.h>
+ #include <proxies/FfxApi_Proxy.h>
++#include "BeamRepairVk.h"
++#include "BeamCaptureVk.h"
+ #include <shaders/hud_copy/HudCopy_Vk.h>
+ #include <shaders/hudless_compare_compute/HCC_Vk.h>
+ 
+@@ -53,6 +55,19 @@
+     uint64_t _lastDispatchedFrameId = 0;
+     bool _shutdownPrepared = false;
+ 
++    BeamRepairVk _repair;
++    BeamCaptureVk _capture;
++    ImageCopy _lastColor {}, _filtered {};
++    uint64_t _colorId = 0, _preparedId = 0;
++    int _pendingRepair = -1;
++    bool _repairBlocked = false;
++    VkFence _repairDone[BUFFER_COUNT] {};
++    void PrepareRepair(VkCommandBuffer, uint64_t, const VkFGResource&, const VkFGResource&,
++                       ffxDispatchDescFrameGenerationPrepare&);
++    void RepairScene(const ffxDispatchDescFrameGeneration&);
++    void ReleaseRepair();
++    void RetireRepair();
++
+     void CreateContext();
+     void QueryVersions();
+     bool IsDriverVersionSelected();
+diff --git a/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.cpp b/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.cpp
+--- a/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.cpp
++++ b/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.cpp
+@@ -31,6 +31,8 @@
+ 
+     if (ffxApiIsDepthFormat(resource.format))
+         desc.usage |= FFX_API_RESOURCE_USAGE_DEPTHTARGET;
++    if (ffxApiIsStencilFormat(resource.format))
++        desc.usage |= FFX_API_RESOURCE_USAGE_STENCILTARGET;
+ 
+     return ffxApiGetResourceVK(resource.image, desc, state);
+ }
+@@ -366,7 +368,9 @@
+         LOG_WARN("Game presents from a different queue than the one given to FFX");
+     }
+ 
+-    return _functions.pOutQueuePresentKHR(queue, pPresentInfo);
++    const auto result = _functions.pOutQueuePresentKHR(queue, pPresentInfo);
++    RetireRepair();
++    return result;
+ }
+ 
+ void FSRFG_Vk::SetHdrMetadata(VkDevice device, VkSwapchainKHR swapchain, const VkHdrMetadataEXT* pMetadata)
+@@ -392,6 +396,7 @@
+         vkDestroyImageView(_device, view, nullptr);
+ 
+     _presentViews.clear();
++    ReleaseRepair();
+     _swapchain = VK_NULL_HANDLE;
+     _surface = VK_NULL_HANDLE;
+     _beamNgScRgb = false;
+@@ -674,6 +679,7 @@
+ 
+ void FSRFG_Vk::Deactivate()
+ {
++    _colorId = _preparedId = 0;
+     if (!_isActive)
+         return;
+ 
+@@ -750,12 +756,13 @@
+ {
+     OwnedLockGuard lock(Mutex, 2);
+ 
+-    // Game stopped sending new frames, menus and such
+-    if ((_fgFramePresentId - _lastFGFramePresentId) > 3 && IsActive() && !_waitingNewFrameData)
+-    {
+-        LOG_DEBUG("Pausing FG");
++    // BeamNG presents loading screens without running the upscaler.
++    // Stop interpolation before the SDK sees an already submitted frame.
++    if (_lastDispatchedFrame != 0 && _frameCount == _lastDispatchedFrame && IsActive())
++    {
++        LOG_DEBUG("VK30 suspending interpolation at frame {}", _frameCount);
+         Deactivate();
+-        _waitingNewFrameData = true;
++        UpdateTarget();
+         return false;
+     }
+ 
+@@ -833,7 +840,19 @@
+ 
+     _hudlessInCopy[fIndex] = false;
+ 
+-    if (auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex); hudless && fitsSwapchain && !_beamNgScRgb)
++    auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
++    if (hudless && hudless->beamPass)
++    {
++        const auto ui = GetResource(FG_ResourceType::UIColor, fIndex);
++        if (fitsSwapchain && ui && ui->beamPass == hudless->beamPass && ui->cmdBuffer == hudless->cmdBuffer &&
++            OwnCopy(*hudless, fIndex) && OwnCopy(*ui, fIndex) && hudless->format == _swapchainFormat &&
++            hudless->width == _swapchainExtent.width && hudless->height == _swapchainExtent.height)
++        {
++            if (auto layout = GetFfxState(hudless->layout))
++                fgConfig.HUDLessColor = GetFfxResource(*hudless, *layout);
++        }
++    }
++    else if (hudless && fitsSwapchain && !_beamNgScRgb)
+     {
+         // FFX only accepts a few formats close to the swapchain's, converting avoids that.
+         // The HUD shaders change and read our copy.
+@@ -862,6 +881,9 @@
+             LOG_WARN("Hudless layout {} isn't supported", magic_enum::enum_name(hudless->layout));
+     }
+ 
++    if (willDispatchFrame % 60 == 0)
++        LOG_DEBUG("VK31 frame={} HUDLessColor={} scRGB={}", willDispatchFrame,
++                  fgConfig.HUDLessColor.resource != nullptr, _beamNgScRgb);
+     fgConfig.generationRect.left =
+         config->FGRectLeft.value_or(_interpolationLeft[fIndex].value_or((_swapchainExtent.width - rectWidth) / 2));
+     fgConfig.generationRect.top =
+@@ -923,7 +945,12 @@
+     ImageBarrier(cmdBuffer, depth->image, depth->format, depth->layout, readLayout);
+     ImageBarrier(cmdBuffer, velocity->image, velocity->format, velocity->layout, readLayout);
+ 
++    if (!fgConfig.allowAsyncWorkloads && !UsesDriver() && !config->FGDebugView.value_or_default())
++        PrepareRepair(cmdBuffer, willDispatchFrame, *depth, *velocity, dfgPrepare);
++    else
++        _preparedId = _colorId = 0;
+     result = _ffx->Dispatch(&_fgContext, &dfgPrepare.header);
++    if (result != FFX_API_RETURN_OK) _preparedId = _colorId = 0;
+     LOG_DEBUG("Prepare result: {}, frame: {}, fIndex: {}", FfxApiProxy::ReturnCodeToString(result), willDispatchFrame,
+               fIndex);
+ 
+@@ -954,7 +981,7 @@
+     auto& state = State::Instance();
+     auto config = Config::Instance();
+ 
+-    params->reset = !config->FGSkipReset.value_or_default() && _reset[fIndex] != 0;
++    params->reset = params->reset || (!config->FGSkipReset.value_or_default() && _reset[fIndex] != 0);
+ 
+     // Async needs consecutive frame ids unless resetting, they skip after pauses
+     if (params->frameID != _lastDispatchedFrameId + 1 && !params->reset)
+@@ -993,7 +1020,210 @@
+     else
+         DispatchHudShaders(params);
+ 
+-    return _ffx->Dispatch(&_fgContext, &params->header);
++    const auto result = _ffx->Dispatch(&_fgContext, &params->header);
++    if (result == FFX_API_RETURN_OK) RepairScene(*params);
++    return result;
++}
++
++// The generated image is submitted after the prepare fence. Retire its
++// descriptor set separately, without waiting on the CPU every frame.
++void FSRFG_Vk::RetireRepair()
++{
++    if (_pendingRepair < 0) return;
++    auto& fence = _repairDone[_pendingRepair];
++    _pendingRepair = -1;
++    VkFenceCreateInfo info { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++    if ((!fence && vkCreateFence(_device, &info, nullptr, &fence) != VK_SUCCESS) ||
++        vkResetFences(_device, 1, &fence) != VK_SUCCESS ||
++        vkQueueSubmit(_gameQueue, 0, nullptr, fence) != VK_SUCCESS)
++    {
++        LOG_WARN("Vulkan repair fence unavailable, suspending repair");
++        _repairBlocked = true;
++    }
++}
++
++void FSRFG_Vk::ReleaseRepair()
++{
++    if (!_repair.device) return;
++    _capture.Finish(_device,_repairDone);
++    _capture.Clear(_device);
++    // The FFX swapchain has drained presentation at this point.
++    for (auto& f : _repairDone)
++    {
++        if (f) vkDestroyFence(_device, f, nullptr);
++        f = VK_NULL_HANDLE;
++    }
++    _repair.Release();
++    DestroyCopy(_lastColor);
++    DestroyCopy(_filtered);
++    _colorId = _preparedId = 0;
++    _pendingRepair = -1;
++    _repairBlocked = false;
++}
++
++void FSRFG_Vk::PrepareRepair(VkCommandBuffer cmd, uint64_t id, const VkFGResource& depth,
++                             const VkFGResource& mv, ffxDispatchDescFrameGenerationPrepare& prepare)
++{
++    const uint32_t i = id % BUFFER_COUNT;
++    const auto w = depth.width, h = depth.height;
++    const auto width = _swapchainExtent.width, height = _swapchainExtent.height;
++    const bool continuous = _preparedId && id == _preparedId + 1 && !_reset[i];
++    _preparedId = 0;
++    if (_repairBlocked || _pendingRepair >= 0 || !w || !h || !width || !height ||
++        !IsInvertedDepth() || !depth.view || !mv.view || !OwnCopy(depth, i) || !OwnCopy(mv, i) ||
++        w != depth.imageWidth || h != depth.imageHeight || w != mv.imageWidth || h != mv.imageHeight ||
++        mv.format != VK_FORMAT_R16G16_SFLOAT || w > width || h > height ||
++        width != _constants.displayWidth || height != _constants.displayHeight ||
++        !std::isfinite(_mvScaleX[i]) || !std::isfinite(_mvScaleY[i]) || !_mvScaleX[i] || !_mvScaleY[i] ||
++        (_swapchainFormat != VK_FORMAT_B8G8R8A8_UNORM && _swapchainFormat != VK_FORMAT_R8G8B8A8_UNORM &&
++         _swapchainFormat != VK_FORMAT_R16G16B16A16_SFLOAT))
++    {
++        if (id % 120 == 0) LOG_DEBUG("Vulkan repair skipped: render={}x{} output={}x{} depth={} mv={} inverted={}",
++              w,h,width,height,(int)depth.format,(int)mv.format,IsInvertedDepth());
++        return;
++    }
++    if (!_repair.Init(_device, _physicalDevice, uint64_t(width)*height*8))
++    {
++        LOG_WARN("Vulkan scene repair unavailable, keeping FSR output");
++        _repairBlocked = true;
++        return;
++    }
++    _capture.Finish(_device,_repairDone);
++    _capture.Poll();
++    if (_repairDone[i] && vkGetFenceStatus(_device, _repairDone[i]) != VK_SUCCESS) return;
++    _preparedId = id;
++    auto prev = GetResource(FG_ResourceType::Depth, (i + BUFFER_COUNT - 1) % BUFFER_COUNT);
++    if (!continuous || !prev || !prev->view || prev->image == depth.image || prev->format != depth.format ||
++        prev->width != w || prev->height != h || !OwnCopy(*prev, (i + BUFFER_COUNT - 1) % BUFFER_COUNT))
++    {
++        _colorId = 0;
++        return;
++    }
++    auto filtered = mv;
++    constexpr auto read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    filtered.layout = read;
++    if (!CopyImage(cmd, filtered, _filtered, mv.format)) return;
++    ImageBarrier(cmd, prev->image, prev->format, prev->layout, read);
++    _repair.Run(cmd, i, true, { w,h,0,0,_mvScaleX[i],_mvScaleY[i],0,0 },
++                { mv.view,depth.view,prev->view,mv.view,mv.view,mv.view,mv.view });
++    ImageBarrier(cmd, prev->image, prev->format, read, prev->layout);
++    ImageBarrier(cmd, filtered.image, filtered.format, dst, dst);
++    _repair.Copy(cmd, filtered.image, w, h);
++    ImageBarrier(cmd, filtered.image, filtered.format, dst, read);
++    prepare.motionVectors = GetFfxResource(filtered, FFX_API_RESOURCE_STATE_COMPUTE_READ);
++}
++
++void FSRFG_Vk::RepairScene(const ffxDispatchDescFrameGeneration& d)
++{
++    if (!_preparedId || d.frameID != _preparedId || d.numGeneratedFrames != 1 || !d.commandList ||
++        !d.presentColor.resource || !d.outputs[0].resource || d.outputs[0].resource == d.presentColor.resource)
++        return;
++
++    const auto i = uint32_t(d.frameID % BUFFER_COUNT);
++    const auto j = (i + BUFFER_COUNT - 1) % BUFFER_COUNT;
++    auto cmd = (VkCommandBuffer)d.commandList;
++    auto depth = GetResource(FG_ResourceType::Depth, i);
++    auto prev = GetResource(FG_ResourceType::Depth, j);
++    auto mv = GetResource(FG_ResourceType::Velocity, i);
++    auto ui = GetResource(FG_ResourceType::UIColor, i);
++    auto src = (VkImage)d.presentColor.resource;
++    auto out = (VkImage)d.outputs[0].resource;
++    const auto w = _swapchainExtent.width, h = _swapchainExtent.height;
++    if (!depth || !mv || w != d.presentColor.description.width || h != d.presentColor.description.height ||
++        w != d.outputs[0].description.width || h != d.outputs[0].description.height ||
++        d.outputs[0].description.format != d.presentColor.description.format) return;
++    constexpr auto read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++    const auto srcLayout = GetLayout(d.presentColor.state), outLayout = GetLayout(d.outputs[0].state);
++    VkFGResource color {};
++    color.type = FG_ResourceType::Color;
++    color.image = src;
++    color.format = _swapchainFormat;
++    color.layout = srcLayout;
++    color.width = color.imageWidth = w;
++    color.height = color.imageHeight = h;
++    if (!d.reset && _colorId && d.frameID == _colorId + 1 && prev && prev->view && _lastColor.view &&
++        _lastColor.width == w && _lastColor.height == h && prev->width == depth->width && prev->height == depth->height &&
++        PresentView(src) && PresentView(out))
++    {
++        const bool mask = ui && ui->view && OwnCopy(*ui, i);
++        const uint32_t format = _swapchainFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 0u :
++                                _swapchainFormat == VK_FORMAT_B8G8R8A8_UNORM ? 1u : 2u;
++        auto transition = [&](const VkFGResource& r, bool restore) {
++            ImageBarrier(cmd, r.image, r.format, restore ? read : r.layout, restore ? r.layout : read);
++        };
++        transition(color, false);
++        transition(*depth, false);
++        transition(*prev, false);
++        transition(*mv, false);
++        if (mask) transition(*ui, false);
++        ImageBarrier(cmd, out, _swapchainFormat, outLayout, read);
++        ImageBarrier(cmd, _lastColor.image, _swapchainFormat, dst, read);
++        const uint64_t frameBytes = uint64_t(w)*h*(format ? 4 : 8);
++        const uint64_t plane = uint64_t(depth->width)*depth->height*4;
++        const uint64_t uiBytes = mask ? uint64_t(ui->width)*ui->height*4 : 0;
++        const bool capture = prev->format == depth->format &&
++            (depth->format == VK_FORMAT_D32_SFLOAT || depth->format == VK_FORMAT_R32_SFLOAT ||
++             depth->format == VK_FORMAT_D32_SFLOAT_S8_UINT || depth->format == VK_FORMAT_D24_UNORM_S8_UINT ||
++             depth->format == VK_FORMAT_X8_D24_UNORM_PACK32) &&
++            _capture.Start(_device,_physicalDevice,4*frameBytes+3*plane+uiBytes,int(i));
++        auto copyPlane = [&](VkImage image, VkFormat fmt, uint32_t width, uint32_t height, VkDeviceSize offset)
++        {
++            VkBufferImageCopy region {};
++            region.bufferOffset = offset;
++            region.imageSubresource.aspectMask = ffxApiIsDepthFormat(fmt) ?
++                VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
++            region.imageSubresource.layerCount = 1;
++            region.imageExtent = {width,height,1};
++            ImageBarrier(cmd,image,fmt,read,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++            vkCmdCopyImageToBuffer(cmd,image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,_capture.buffer,1,&region);
++            ImageBarrier(cmd,image,fmt,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,read);
++        };
++        if (capture)
++        {
++            _capture.header = std::format("FGNGVK1 {} {} {} {} {} {} {} {} {} {} {} {} {}",
++                d.frameID,w,h,int(_swapchainFormat),depth->width,depth->height,_mvScaleX[i],_mvScaleY[i],
++                mask?ui->width:0,mask?ui->height:0,mask?int(ui->format):0,int(d.backbufferTransferFunction),int(depth->format));
++            copyPlane(src,_swapchainFormat,w,h,0);
++            copyPlane(_lastColor.image,_swapchainFormat,w,h,frameBytes);
++            copyPlane(out,_swapchainFormat,w,h,2*frameBytes);
++            copyPlane(mv->image,mv->format,mv->width,mv->height,4*frameBytes);
++            copyPlane(depth->image,depth->format,depth->width,depth->height,4*frameBytes+plane);
++            copyPlane(prev->image,prev->format,prev->width,prev->height,4*frameBytes+2*plane);
++            if (mask) copyPlane(ui->image,ui->format,ui->width,ui->height,4*frameBytes+3*plane);
++        }
++        _repair.Run(cmd, i, false, {w,h,depth->width,depth->height,
++                     _mvScaleX[i] * w / depth->width, _mvScaleY[i] * h / depth->height, mask ? 1u : 0u, format},
++                    {PresentView(src),mv->view,prev->view,depth->view,_lastColor.view,
++                     mask ? ui->view : PresentView(src),PresentView(out)});
++        ImageBarrier(cmd, out, _swapchainFormat, read, dst);
++        _repair.Copy(cmd, out, w, h);
++        if (capture)
++        {
++            ImageBarrier(cmd,out,_swapchainFormat,dst,read);
++            copyPlane(out,_swapchainFormat,w,h,3*frameBytes);
++            VkMemoryBarrier host {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++            host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++            host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
++                                 0,1,&host,0,nullptr,0,nullptr);
++            ImageBarrier(cmd,out,_swapchainFormat,read,outLayout);
++        }
++        else ImageBarrier(cmd, out, _swapchainFormat, dst, outLayout);
++        ImageBarrier(cmd, _lastColor.image, _swapchainFormat, read, dst);
++        transition(color, true);
++        transition(*depth, true);
++        transition(*prev, true);
++        transition(*mv, true);
++        if (mask) transition(*ui, true);
++        _pendingRepair = int(i);
++        if (d.frameID % 60 == 0)
++            LOG_DEBUG("VK31 repair frame={} uiMask={} {}x{} uiFormat={} scRGB={} scale=({}, {}) render={}x{}",
++                      d.frameID,mask,mask?ui->width:0,mask?ui->height:0,mask?int(ui->format):0,_beamNgScRgb,
++                      _mvScaleX[i],_mvScaleY[i],depth->width,depth->height);
++    }
++    _colorId = CopyImage(cmd, color, _lastColor, _swapchainFormat) ? d.frameID : 0;
+ }
+ 
+ void FSRFG_Vk::DispatchHudShaders(ffxDispatchDescFrameGeneration* params)
+diff --git a/FrameGenNGEngine/hudfix/Hudfix_Vk.h b/FrameGenNGEngine/hudfix/Hudfix_Vk.h
+--- a/FrameGenNGEngine/hudfix/Hudfix_Vk.h
++++ b/FrameGenNGEngine/hudfix/Hudfix_Vk.h
+@@ -10,6 +10,7 @@
+ class Hudfix_Vk
+ {
+   public:
++    static VkFormat DepthFormat(VkImage image);
+     static void HookDevice(VkDevice device);
+ 
+     static void UpscaleEnd(VkCommandBuffer cmdBuffer);
+diff --git a/FrameGenNGEngine/hudfix/Hudfix_Vk.cpp b/FrameGenNGEngine/hudfix/Hudfix_Vk.cpp
+--- a/FrameGenNGEngine/hudfix/Hudfix_Vk.cpp
++++ b/FrameGenNGEngine/hudfix/Hudfix_Vk.cpp
+@@ -20,6 +20,8 @@
+     VkFormat format = VK_FORMAT_UNDEFINED;
+     VkExtent2D extent {};
+     bool swapchain = false;
++    bool browser = false;
++    bool copyable = false;
+ };
+ 
+ struct AttachmentOps
+@@ -42,8 +44,13 @@
+ 
+ struct StoredImage
+ {
++    // Serial validates the exact pass. Ordinal only predicts when to stage a copy.
++
+     VkImage image = VK_NULL_HANDLE;
+     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
++    uint64_t serial = 0;
++    uint32_t ordinal = 0;
++    bool staged = false;
+ };
+ 
+ // Image of a descriptor set slot, image is null when the slot got an untracked view.
+@@ -106,12 +113,25 @@
+ 
+ static std::shared_mutex _trackMutex;
+ static ankerl::unordered_dense::map<VkImage, ImageInfo> _images;
++// Depth attachments are never candidates for browser or hudless extraction.
++static ankerl::unordered_dense::map<VkImage, VkFormat> _depthFormats;
++
++VkFormat Hudfix_Vk::DepthFormat(VkImage image)
++{
++    std::shared_lock lock(_trackMutex);
++    auto it = _depthFormats.find(image);
++    return it == _depthFormats.end() ? VK_FORMAT_UNDEFINED : it->second;
++}
+ static ankerl::unordered_dense::map<VkImageView, VkImage> _views;
+ static ankerl::unordered_dense::map<VkFramebuffer, std::vector<VkImage>> _framebuffers;
+ static ankerl::unordered_dense::map<VkRenderPass, std::vector<AttachmentOps>> _renderPasses;
+ 
+ // Attachments to check when the command buffer's current render pass instance ends
++static std::atomic<uint64_t> _passSerial { 0 };
++static std::atomic<uint32_t> _passIndex { 0 }, _lastBrowserPass { 0 };
++struct BrowserPair { DescriptorImage ui, scene; };
+ static std::mutex _pendingMutex;
++static ankerl::unordered_dense::map<VkCommandBuffer, BrowserPair> _browser;
+ static ankerl::unordered_dense::map<VkCommandBuffer, std::vector<StoredImage>> _pendingEnds;
+ 
+ static std::shared_mutex _descriptorMutex;
+@@ -174,6 +194,8 @@
+ 
+ static bool HudfixEnabled()
+ {
++    // Use only the browser alpha for BeamNG FSR, not the generic hudless search.
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG) return false;
+     return State::Instance().activeFgInput == FGInput::Upscaler && Config::Instance()->FGHUDFix.value_or_default();
+ }
+ 
+@@ -214,6 +236,7 @@
+ 
+     std::scoped_lock lock(_captureMutex);
+     _candidateCount = 0;
++    _passIndex.store(0);
+     _upscaleFrame.fetch_add(1, std::memory_order_release);
+ }
+ 
+@@ -289,7 +312,13 @@
+     std::unique_lock lock(_trackMutex);
+ 
+     for (uint32_t i = 0; i < count; i++)
+-        _images[images[i]] = { fg->SwapchainFormat(), fg->SwapchainExtent(), true };
++    {
++        auto& info = _images[images[i]];
++        info.format = fg->SwapchainFormat();
++        info.extent = fg->SwapchainExtent();
++        info.swapchain = true;
++        info.browser = false;
++    }
+ }
+ 
+ static void CheckTrackedImage(VkCommandBuffer cmdBuffer, VkImage image, VkImageLayout layout)
+@@ -308,12 +337,168 @@
+     Hudfix_Vk::CheckImage(cmdBuffer, image, info.format, info.extent, layout);
+ }
+ 
++// BeamNG draws its CEF browser through uiComposite_fragment.hlsl.
++// Only observe sampled inputs on a loaded display attachment, after FSR.
++// Never feed a guessed pre-tonemap image back to FidelityFX in HDR.
++static bool BeamMaskActive()
++{
++    auto& state = State::Instance();
++    auto fg = state.currentVkFG;
++    return fg && !state.isShuttingDown && state.activeFgOutput == FGOutput::FSRFG &&
++           state.activeFgInput == FGInput::Upscaler && fg->IsActive() && !fg->IsPaused() &&
++           _upscaleFrame.load() > _searchDoneFrame.load();
++}
++
++static bool IsUiFormat(VkFormat format);
++
++static void RecordBrowser(VkCommandBuffer cmd, uint32_t count, const VkDescriptorSet* sets)
++{
++    if (!BeamMaskActive()) return;
++    {
++        std::scoped_lock lock(_pendingMutex);
++        if (!_pendingEnds.contains(cmd)) return;
++    }
++    const auto extent = State::Instance().currentVkFG->SwapchainExtent();
++    DescriptorImage candidate {}, scene {};
++    int best = 0;
++    bool conflict = false;
++    {
++        std::shared_lock descriptors(_descriptorMutex);
++        std::shared_lock images(_trackMutex);
++        for (uint32_t i = 0; i < count; ++i)
++        {
++            auto found = _setImages.find(sets[i]);
++            if (found == _setImages.end()) continue;
++            for (const auto& entry : found->second)
++            {
++                if (entry.storage || entry.element != 0 ||
++                    (entry.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
++                     entry.layout != VK_IMAGE_LAYOUT_GENERAL)) continue;
++                auto it = _images.find(entry.image);
++                if (it == _images.end() || it->second.swapchain || !it->second.browser) continue;
++                auto size = it->second.extent;
++                if (size.width < extent.width / 3 || size.height < extent.height / 3 ||
++                    size.width > 2 * extent.width || size.height > 2 * extent.height ||
++                    std::abs(double(size.width)*extent.height - double(size.height)*extent.width) >
++                        0.025 * size.height * extent.width) continue;
++                // CEF is a BGRA upload, often at the UI resolution. The full
++                // size RGBA post-process input is not the browser alpha.
++                const bool scaled = size.width != extent.width || size.height != extent.height;
++                const bool bgra = IFGFeature_Vk::WithoutSrgb(it->second.format) == VK_FORMAT_B8G8R8A8_UNORM;
++                if (!bgra && !scaled) continue;
++                const int rank = (bgra ? 2 : 0) + int(scaled);
++                if (rank == best && candidate.image != entry.image) conflict = true;
++                if (rank <= best) continue;
++                best = rank;
++                conflict = false;
++                candidate = entry;
++                scene = {};
++                // BeamNG uiComposite uses texture0 at t0 and a snapshot of
++                // the post-tonemap destination at t1 in the SAME descriptor set.
++                if (State::Instance().currentVkFG->UsesBeamNgScRgb())
++                {
++                    for (const auto& s : found->second)
++                    {
++                        if (s.storage || s.binding != entry.binding+1 || s.element || !s.image ||
++                            (s.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
++                             s.layout != VK_IMAGE_LAYOUT_GENERAL)) continue;
++                        auto si = _images.find(s.image);
++                        if (si == _images.end() || si->second.swapchain || !si->second.copyable ||
++                            si->second.format != VK_FORMAT_R16G16B16A16_SFLOAT ||
++                            si->second.extent.width != extent.width || si->second.extent.height != extent.height) continue;
++                        scene = s;
++                    }
++                }
++            }
++        }
++    }
++    if (candidate.image && !conflict)
++    {
++        std::scoped_lock lock(_pendingMutex);
++        _browser[cmd] = { candidate, scene };
++    }
++}
++
++static void CaptureBrowser(VkCommandBuffer cmd, BrowserPair pair, const StoredImage& pass)
++{
++    const auto& ui = pair.ui;
++    if (!ui.image || !BeamMaskActive()) return;
++    ImageInfo info;
++    {
++        std::shared_lock lock(_trackMutex);
++        auto it = _images.find(ui.image);
++        if (it == _images.end() || !it->second.browser) return;
++        info = it->second;
++    }
++    auto resource = CopiedResource(FG_ResourceType::UIColor, cmd, ui.image, info.format, info.extent, ui.layout);
++    auto fg = State::Instance().currentVkFG;
++    resource.frameIndex = fg->GetIndex();
++    resource.beamPass = pass.serial;
++    if (!fg->SetResource(&resource)) return;
++    _lastBrowserPass.store(pass.ordinal);
++    bool paired = pass.staged;
++    const auto& scene = pair.scene;
++    if (!paired && scene.image && scene.image != pass.image && fg->UsesBeamNgScRgb() &&
++        fg->SwapchainFormat() == VK_FORMAT_R16G16B16A16_SFLOAT)
++    {
++        auto clean = CopiedResource(FG_ResourceType::HudlessColor, cmd, scene.image, fg->SwapchainFormat(),
++                                    fg->SwapchainExtent(), scene.layout);
++        clean.frameIndex = resource.frameIndex;
++        clean.beamPass = pass.serial;
++        paired = fg->SetResource(&clean);
++    }
++    if (_upscaleFrame.load() % 120 == 0)
++        LOG_DEBUG("VK31 CEF alpha {}x{} binding={} pass={} staged={} sceneTex={} paired={}",
++                  info.extent.width, info.extent.height, ui.binding, pass.ordinal, pass.staged,
++                  bool(scene.image), paired);
++}
++
+ // Copies can't be recorded inside a render pass instance, so attachments are checked right before and after one
+ static void BeginPass(VkCommandBuffer cmdBuffer, const std::vector<Attachment>& attachments)
+ {
+     std::vector<StoredImage> stored;
+-
+-    for (auto& attachment : attachments)
++    if (BeamMaskActive())
++    {
++        auto fg = State::Instance().currentVkFG;
++        auto size = fg->SwapchainExtent();
++        std::shared_lock lock(_trackMutex);
++        for (const auto& a : attachments)
++        {
++            auto it = _images.find(a.image);
++            // HDR composites from sceneTex rather than loading the target.
++            if (!a.store || (!a.load && !fg->UsesBeamNgScRgb()) || it == _images.end()) continue;
++            const auto& target = it->second;
++            if (target.swapchain || (target.extent.width == size.width && target.extent.height == size.height &&
++                target.format == fg->SwapchainFormat()))
++                stored.push_back({ a.image, a.endLayout });
++        }
++        // Copy BEFORE blending, outside the render pass. Never add transfer
++        // usage to game images. Only stage the previous CEF pass, and discard
++        // the copy at present if the browser did not bind in that exact pass.
++        if (stored.size() == 1)
++        {
++            auto& target = stored.front();
++            target.serial = ++_passSerial;
++            target.ordinal = ++_passIndex;
++            auto info = _images.at(target.image);
++            lock.unlock();
++            if (info.copyable && target.ordinal == _lastBrowserPass.load() && info.format == fg->SwapchainFormat())
++            {
++                for (const auto& a : attachments)
++                {
++                    if (a.image != target.image || !a.load || a.beginLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
++                        a.beginLayout == VK_IMAGE_LAYOUT_PREINITIALIZED) continue;
++                    auto clean = CopiedResource(FG_ResourceType::HudlessColor, cmdBuffer, a.image,
++                                                info.format, info.extent, a.beginLayout);
++                    clean.beamPass = target.serial;
++                    clean.frameIndex = fg->GetIndex();
++                    target.staged = fg->SetResource(&clean);
++                    break;
++                }
++            }
++        }
++    }
++    else for (auto& attachment : attachments)
+     {
+         if (attachment.load)
+             CheckTrackedImage(cmdBuffer, attachment.image, attachment.beginLayout);
+@@ -324,6 +509,7 @@
+ 
+     std::scoped_lock lock(_pendingMutex);
+ 
++    _browser.erase(cmdBuffer);
+     if (stored.empty())
+         _pendingEnds.erase(cmdBuffer);
+     else
+@@ -332,6 +518,7 @@
+ 
+ static void EndPass(VkCommandBuffer cmdBuffer)
+ {
++    BrowserPair ui {};
+     std::vector<StoredImage> stored;
+     {
+         std::scoped_lock lock(_pendingMutex);
+@@ -340,10 +527,16 @@
+         if (it == _pendingEnds.end())
+             return;
+ 
++        if (auto b = _browser.find(cmdBuffer); b != _browser.end())
++        {
++            ui = b->second;
++            _browser.erase(b);
++        }
+         stored = std::move(it->second);
+         _pendingEnds.erase(it);
+     }
+ 
++    if (!stored.empty()) CaptureBrowser(cmdBuffer, ui, stored.front());
+     for (auto& image : stored)
+         CheckTrackedImage(cmdBuffer, image.image, image.layout);
+ }
+@@ -693,16 +886,36 @@
+ static VkResult hkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
+                               const VkAllocationCallbacks* pAllocator, VkImage* pImage)
+ {
++    bool browser = State::Instance().activeFgOutput == FGOutput::FSRFG &&
++        IsUiFormat(pCreateInfo->format) && pCreateInfo->mipLevels == 1 && pCreateInfo->arrayLayers == 1 &&
++        pCreateInfo->imageType == VK_IMAGE_TYPE_2D && pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
++        (pCreateInfo->usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
++        pCreateInfo->extent.width >= 320 && pCreateInfo->extent.height >= 200;
++    // Never change a game's requested usage: its allocation may have been
++    // calculated from the original flags before vkCreateImage.
++    browser = browser && (pCreateInfo->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
++        !(pCreateInfo->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT));
+     auto result = o_CreateImage(device, pCreateInfo, pAllocator, pImage);
+ 
++    if (result == VK_SUCCESS && (pCreateInfo->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
++    {
++        std::unique_lock lock(_trackMutex);
++        _depthFormats[*pImage] = pCreateInfo->format;
++        return result;
++    }
++
++    const bool copyable = (pCreateInfo->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
++        pCreateInfo->mipLevels == 1 && pCreateInfo->arrayLayers == 1;
++    const bool snapshot = copyable && pCreateInfo->format == VK_FORMAT_R16G16B16A16_SFLOAT &&
++        (pCreateInfo->usage & VK_IMAGE_USAGE_SAMPLED_BIT);
+     // Hudless candidates are rendered to or written by compute shaders
+     const VkImageUsageFlags candidateUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+ 
+     if (result == VK_SUCCESS && pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
+-        pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT && (pCreateInfo->usage & candidateUsage))
++        pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT && (snapshot || browser || (pCreateInfo->usage & candidateUsage)))
+     {
+         std::unique_lock lock(_trackMutex);
+-        _images[*pImage] = { pCreateInfo->format, { pCreateInfo->extent.width, pCreateInfo->extent.height } };
++        _images[*pImage] = { pCreateInfo->format, { pCreateInfo->extent.width, pCreateInfo->extent.height }, false, browser, copyable };
+     }
+ 
+     return result;
+@@ -713,6 +926,7 @@
+ {
+     {
+         std::unique_lock lock(_trackMutex);
++        _depthFormats.erase(image);
+         _images.erase(image);
+     }
+ 
+@@ -828,7 +1042,7 @@
+ static void hkCmdBeginRenderPass(VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin,
+                                  VkSubpassContents contents)
+ {
+-    BeginPass(commandBuffer, IsSearching() ? RenderPassAttachments(pRenderPassBegin) : std::vector<Attachment> {});
++    BeginPass(commandBuffer, (BeamMaskActive() || IsSearching()) ? RenderPassAttachments(pRenderPassBegin) : std::vector<Attachment> {});
+     o_CmdBeginRenderPass(commandBuffer, pRenderPassBegin, contents);
+ }
+ 
+@@ -836,7 +1050,7 @@
+ static void hkCmdBeginRenderPass2(VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin,
+                                   const VkSubpassBeginInfo* pSubpassBeginInfo)
+ {
+-    BeginPass(commandBuffer, IsSearching() ? RenderPassAttachments(pRenderPassBegin) : std::vector<Attachment> {});
++    BeginPass(commandBuffer, (BeamMaskActive() || IsSearching()) ? RenderPassAttachments(pRenderPassBegin) : std::vector<Attachment> {});
+     Original(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
+ }
+ 
+@@ -857,7 +1071,7 @@
+ template <PFN_vkCmdBeginRendering& Original>
+ static void hkCmdBeginRendering(VkCommandBuffer commandBuffer, const VkRenderingInfo* pRenderingInfo)
+ {
+-    BeginPass(commandBuffer, IsSearching() ? RenderingAttachments(pRenderingInfo) : std::vector<Attachment> {});
++    BeginPass(commandBuffer, (BeamMaskActive() || IsSearching()) ? RenderingAttachments(pRenderingInfo) : std::vector<Attachment> {});
+     Original(commandBuffer, pRenderingInfo);
+ }
+ 
+@@ -983,6 +1197,11 @@
+ {
+     o_CmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, firstSet, descriptorSetCount, pDescriptorSets,
+                             dynamicOffsetCount, pDynamicOffsets);
++    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
++    {
++        RecordBrowser(commandBuffer, descriptorSetCount, pDescriptorSets);
++        return;
++    }
+ 
+     if (!TracksBindings(pipelineBindPoint))
+         return;
+@@ -1067,7 +1286,8 @@
+ 
+ void Hudfix_Vk::HookDevice(VkDevice device)
+ {
+-    if (o_CreateImage != nullptr || Config::Instance()->FGDisableHUDFix.value_or_default())
++    if (o_CreateImage != nullptr || (State::Instance().activeFgOutput != FGOutput::FSRFG &&
++        Config::Instance()->FGDisableHUDFix.value_or_default()))
+         return;
+ 
+     LOG_FUNC();
+diff --git a/FrameGenNGEngine/framegen/ffx/BeamSceneVk.hlsl b/FrameGenNGEngine/framegen/ffx/BeamSceneVk.hlsl
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/framegen/ffx/BeamSceneVk.hlsl
+@@ -0,0 +1,609 @@
++
++Texture2D<float4> Color : register(t0);
++Texture2D<float2> Motion : register(t1);
++Texture2D<float> PreviousDepth : register(t2);
++Texture2D<float> CurrentDepth : register(t3);
++Texture2D<float4> PreviousColor : register(t4);
++Texture2D<float4> Interface : register(t5);
++Texture2D<float4> Interpolated : register(t6);
++RWByteAddressBuffer Target : register(u0);
++struct Params { uint2 display; uint2 render; float2 scale; uint hasUI; uint format; };
++[[vk::push_constant]] Params constants;
++#define DisplaySize constants.display
++#define RenderSize constants.render
++#define MotionToDisplayPixels constants.scale
++#define HasInterface constants.hasUI
++#define Format constants.format
++
++void StorePixel(uint2 p, float4 color)
++{
++    uint i = p.y * DisplaySize.x + p.x;
++    if (Format == 0)
++    {
++        // Preserve signed scRGB and highlights above 1.0.
++        uint4 h = f32tof16(color);
++        Target.Store2(8*i, h.xz | (h.yw << 16));
++    }
++    else
++    {
++        uint4 b = uint4(round(saturate(color) * 255.0));
++        if (Format == 1) b = b.bgra;
++        Target.Store(4*i, b.x | (b.y<<8) | (b.z<<16) | (b.w<<24));
++    }
++}
++int2 RenderPixel(float2 p)
++{
++    return clamp(int2((p + 0.5) * float2(RenderSize) / float2(DisplaySize)), 0, int2(RenderSize) - 1);
++}
++
++bool Inside(float2 p) { return all(isfinite(p)) && all(p >= 0.0) && all(p < float2(DisplaySize) - 1.0); }
++float Peak(float3 c) { return max(c.r, max(c.g, c.b)); }
++
++float3 Bilinear(Texture2D<float4> image, float2 p)
++{
++    int2 base = int2(p);
++    float2 f = frac(p);
++    float3 upper = lerp(image.Load(int3(base, 0)).rgb, image.Load(int3(base + int2(1,0), 0)).rgb, f.x);
++    float3 lower = lerp(image.Load(int3(base + int2(0,1), 0)).rgb, image.Load(int3(base + 1, 0)).rgb, f.x);
++    return lerp(upper, lower, f.y);
++}
++
++bool EndpointsAgree(int2 p, float tolerance)
++{
++    p = clamp(p, 0, int2(DisplaySize) - 1);
++    float3 a = Color.Load(int3(p, 0)).rgb, b = PreviousColor.Load(int3(p, 0)).rgb;
++    return Peak(abs(a - b) / max(0.035, max(abs(a), abs(b)))) < tolerance;
++}
++
++// A road vector can project back onto a screen-stationary vehicle. Check
++// motion as well as depth because the tyre and road meet at the same depth.
++bool CrossesStableSurface(float2 p, float2 mv, float depth)
++{
++    [loop] for (int stepIndex = 1; stepIndex <= 6; ++stepIndex)
++    {
++        float2 samplePosition = p + (0.25 * stepIndex) * mv;
++        if (!Inside(samplePosition))
++            break;
++        int2 coord = RenderPixel(samplePosition);
++        float2 other = Motion.Load(int3(coord, 0)) * MotionToDisplayPixels;
++        if (dot(other, other) >= 0.09 * dot(mv, mv) || !all(isfinite(other)))
++            continue;
++        float z = CurrentDepth.Load(int3(coord, 0));
++        float previousZ = PreviousDepth.Load(int3(coord, 0));
++        if (z > 0.75 * depth && abs(z - previousZ) < 0.09 * z)
++            return true;
++    }
++    return false;
++}
++
++
++// At a rolling contact patch the road and tyre have almost equal depth.
++// Look for a persistent motion discontinuity rather than a stationary object.
++// Require a second sample inside the patch to reject isolated vector noise.
++bool ContactBoundary(float2 p, float2 v, float depth)
++{
++    float speed = length(v);
++    float2 axis = v / speed;
++    float2 normal = float2(-axis.y, axis.x);
++    float radius = clamp(speed * 0.55, 5.0, 0.025 * DisplaySize.y);
++    bool contact = false;
++    [loop] for (int i = 0; i < 4; ++i)
++    {
++        float2 ray = (i < 2 ? axis : normal) * ((i & 1) ? -1.0 : 1.0);
++        float2 q = p + radius * ray;
++        if (!Inside(q))
++            continue;
++        int2 pixel = RenderPixel(q);
++        float z = CurrentDepth.Load(int3(pixel, 0));
++        if (abs(z - depth) > 0.10 * depth || abs(PreviousDepth.Load(int3(pixel, 0)) - z) > 0.035 * z)
++            continue;
++        float2 other = Motion.Load(int3(pixel, 0)) * MotionToDisplayPixels;
++        if (!all(isfinite(other)) || length(other - v) < max(5.0, speed * 0.65))
++            continue;
++        float2 nearby = Motion.Load(int3(RenderPixel(q - 2.5 * ray), 0)) * MotionToDisplayPixels;
++        if (length(nearby - other) < 0.25 * length(other - v))
++        {
++            contact = true;
++            break;
++        }
++    }
++    return contact;
++}
++
++float2 MotionAt(float2 p)
++{
++    return Motion.Load(int3(RenderPixel(p), 0)) * MotionToDisplayPixels;
++}
++
++// Linear wheel motion collapses around the axle. Estimate the translation
++// of the vehicle from coherent samples above it before testing rotation.
++groupshared int2 motionSum;
++groupshared uint motionCount;
++groupshared uint wheelVotes;
++groupshared uint nearestBody;
++
++void SampleBody(float2 center, float2 lane)
++{
++    float2 q = center + float2((lane.x-3.5)*0.018, -0.013 - 0.019 * lane.y) * DisplaySize.y;
++    float2 v = MotionAt(q);
++    float2 above = q - float2(0,16);
++    float depth = CurrentDepth.Load(int3(RenderPixel(center),0));
++    float z = CurrentDepth.Load(int3(RenderPixel(q),0));
++    float dz = CurrentDepth.Load(int3(RenderPixel(above),0)) - z;
++    bool valid = Inside(above) && abs(z-depth) < depth*0.45 && abs(dz) < 0.021*z &&
++        length(v - MotionAt(above)) < 6.0 && length(v - MotionAt(q+float2(12,0))) < 7.0 &&
++        length(v) < 0.15 * DisplaySize.y;
++    if (valid)
++        InterlockedMax(nearestBody, asuint(z));
++    GroupMemoryBarrierWithGroupSync();
++    if (valid && z > 0.85 * asfloat(nearestBody))
++    {
++        InterlockedAdd(motionSum.x, int(v.x * 32));
++        InterlockedAdd(motionSum.y, int(v.y * 32));
++        InterlockedAdd(motionCount, 1);
++    }
++}
++
++float2 BodyTranslation()
++{
++    return motionCount >= 2 ? float2(motionSum) / (32.0 * max(1u, motionCount)) : 0.0;
++}
++
++void ClassifyTile(uint2 pixel, uint2 lane)
++{
++    if (all(lane == 0))
++    {
++        wheelVotes = 0;
++        motionSum = 0;
++        motionCount = 0;
++        nearestBody = 0;
++    }
++    GroupMemoryBarrierWithGroupSync();
++    float2 center = float2(pixel - lane) + 3.5;
++    float2 spread = (float2(lane) - 3.5) * 8.0;
++    // Require compression along both axes. Road perspective alone can
++    // contract one axis, even more so with a low chase camera.
++    float2 sampleWheel = center + spread * 1.9;
++    float2 dx = MotionAt(sampleWheel + float2(10,0)) - MotionAt(sampleWheel - float2(10,0));
++    float2 dy = MotionAt(sampleWheel + float2(0,10)) - MotionAt(sampleWheel - float2(0,10));
++    if (dx.x < -12.0 && dy.y < -12.0 &&
++        length(dx + float2(40,0)) < 36.0 && length(dy + float2(0,40)) < 36.0)
++        InterlockedAdd(wheelVotes, 1);
++    GroupMemoryBarrierWithGroupSync();
++    // The branch is uniform across the group after the barrier.
++    [branch] if (wheelVotes >= 3)
++    {
++        SampleBody(center, float2(lane));
++        GroupMemoryBarrierWithGroupSync();
++    }
++}
++
++bool UiCovered(float2 uiPoint)
++{
++    // Match the browser's bilinear coverage at output pixel centres.
++    uint2 size;
++    Interface.GetDimensions(size.x, size.y);
++    float2 at = (uiPoint + 0.5) * float2(size) / float2(DisplaySize) - 0.5;
++    int2 origin = int2(floor(at));
++    int2 last = int2(size) - 1;
++    int2 loUI = clamp(origin, 0, last);
++    int2 hiUI = clamp(origin + 1, 0, last);
++    float2 f = frac(at);
++    float alpha = lerp(lerp(Interface.Load(int3(loUI, 0)).a,
++                Interface.Load(int3(hiUI.x,loUI.y,0)).a, f.x),
++               lerp(Interface.Load(int3(loUI.x,hiUI.y,0)).a,
++                Interface.Load(int3(hiUI,0)).a, f.x), f.y);
++    return alpha >= 0.5 / 255.0;
++}
++
++// A moving shadow is not attached to the road's motion vectors. Require
++// agreement across real frames AND a light/dark split along the ground path.
++// A genuine painted stripe should agree after motion compensation.
++void EvaluateShadow(out float weight, float2 p, float2 v, float depth, float3 now, float3 past, float3 guess)
++{
++    weight = 0.0;
++    float3 err = guess - 0.5*(now+past);
++    if (err.r*err.g <= 0 || err.r*err.b <= 0)
++        return;
++    float contrast = max(0.08,Peak(max(now,past)));
++    float agreement = Peak(abs(now-past)) / contrast;
++    if (agreement >= 0.32 || Peak(abs(err)) < 0.045*contrast)
++        return;
++
++    // Check both sides beyond the midpoint. The shadow itself has no depth edge.
++    float2 q = p - 0.78 * v, r = p + 0.78 * v;
++    if (!Inside(q) || !Inside(r))
++        return;
++    float z1 = CurrentDepth.Load(int3(RenderPixel(q),0));
++    float z2 = CurrentDepth.Load(int3(RenderPixel(r),0));
++    if (abs(z1 + z2 - 2*depth) > 0.04 * depth || min(z1,z2) < 0.6 * depth)
++        return;
++    if (HasInterface != 0 && (UiCovered(q) || UiCovered(r)))
++        return;
++    float3 left = Bilinear(Color,q), right = Bilinear(PreviousColor,r);
++    // A narrow shadow can fit between the two outer probes.
++    float3 l = Bilinear(Color,p-0.5*v), h = Bilinear(PreviousColor,p+0.5*v);
++    if (Peak(abs(l-h)) > Peak(abs(left-right)) && dot(err,l+h-now-past) > 0 &&
++        (HasInterface == 0 || (!UiCovered(p-0.5*v) && !UiCovered(p+0.5*v))))
++    {
++        left = l;
++        right = h;
++    }
++    float3 difference = left - right;
++    float3 spread = abs(difference);
++    float split = min(spread.r,min(spread.g,spread.b)) / contrast;
++    if (split < 0.1 || difference.r*difference.g <= 0 || difference.r*difference.b <= 0 ||
++        dot(err,left+right-now-past) <= 0)
++        return;
++    // Do not flatten a real moving feature visible in both reprojected samples.
++    if (Peak(abs(l-h)) < 0.065*contrast && Peak(abs(l+h-2*guess)) < 0.07*contrast)
++        return;
++    weight = smoothstep(0.10,0.22,split)*(1-smoothstep(0.15,0.32,agreement));
++}
++
++[numthreads(8, 8, 1)]
++void CSMain(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID)
++{
++    ClassifyTile(id.xy, lane.xy);
++    if (any(id.xy >= DisplaySize))
++        return;
++    int2 xy = int2(id.xy);
++    float3 current = Color.Load(int3(xy, 0)).rgb;
++    float3 previous = PreviousColor.Load(int3(xy, 0)).rgb;
++    float3 scale = max(0.035, max(abs(current), abs(previous)));
++    float4 generated = Interpolated[xy]; StorePixel(xy, generated);
++    // Reuse BeamNG's actual composite, including its HDR white level.
++    // Avoid a second source-over operation on translucent panels.
++    if (HasInterface != 0)
++    {
++        if (UiCovered(float2(xy)))
++        {
++            StorePixel(xy, float4(current, generated.a));
++            return;
++        }
++    }
++    float3 low = min(current, previous);
++    float3 high = max(current, previous);
++    float3 clamped = clamp(generated.rgb, low, high);
++    if (!all(isfinite(generated.rgb)) || !all(isfinite(previous)) || !all(isfinite(current)))
++        return;
++
++    float2 p = float2(xy);
++    int2 center = RenderPixel(p);
++    float z = CurrentDepth.Load(int3(center, 0));
++    float prevZ = PreviousDepth.Load(int3(center, 0));
++    float2 mv = Motion.Load(int3(center, 0)) * MotionToDisplayPixels;
++    float speed = length(mv);
++
++    // A cast shadow can stay on the same screen edge while the road moves.
++    // Require a persistent edge in both real images, on a continuous surface,
++    // before rejecting fragments of road or shadow from the wrong side.
++    [branch] if (z > 0 && speed > 8 && speed < DisplaySize.y * 0.20 &&
++                 abs(prevZ - z) < 0.025*z && Peak(abs(generated.rgb-clamped)/scale) > 0.13)
++    {
++        float lumA = dot(current, float3(0.2126,0.7152,0.0722));
++        float lumB = dot(previous, float3(0.2126,0.7152,0.0722));
++        float lumG = dot(generated.rgb, float3(0.2126,0.7152,0.0722));
++        float minLum = min(lumA,lumB), maxLum = max(lumA,lumB);
++        bool darkened = lumG < minLum * 0.84;
++        bool brightened = lumG > maxLum * 1.20;
++        [branch] if (minLum > maxLum*0.32 && (darkened || brightened))
++        {
++            float2 offset = mv * (clamp(speed*0.12,3,14)/speed);
++            [loop] for (int side=0; side<2; ++side)
++            {
++                float2 probe = p + (side == 0 ? offset : -offset);
++                if (!Inside(probe) || abs(CurrentDepth.Load(int3(RenderPixel(probe),0))-z) > 0.055*z ||
++                    length(MotionAt(probe)-mv) > 0.20*speed) continue;
++                float3 n = Bilinear(Color,probe), o = Bilinear(PreviousColor,probe);
++                bool sameEdge = darkened ? all(max(n,o) < 0.52*low) : all(min(n,o) > 1.9*high);
++                if (!sameEdge || (HasInterface != 0 && UiCovered(probe))) continue;
++                float2 q = p-0.5*mv, r = p+0.5*mv;
++                if (!Inside(q) || !Inside(r)) break;
++                // Preserve genuine moving texture supported by both endpoints.
++                float3 now = Bilinear(Color,q), past = Bilinear(PreviousColor,r);
++                if (Peak(abs(now-past)/scale) < 0.12 && Peak(abs(now-generated.rgb)/scale) < 0.10)
++                {
++                    // A thin shaft of light in a cast shadow has dark ground
++                    // on both sides, even though its centre stays lit.
++                    float2 opposite = 2*p-probe;
++                    if (!darkened || lumG > 0.35*minLum || !Inside(opposite) ||
++                        (HasInterface != 0 && UiCovered(opposite)) ||
++                        abs(CurrentDepth.Load(int3(RenderPixel(opposite),0))-z) > 0.055*z ||
++                        length(MotionAt(opposite)-mv) > 0.20*speed ||
++                        !all(max(Bilinear(Color,opposite),Bilinear(PreviousColor,opposite)) < 0.52*low))
++                        break;
++                }
++                StorePixel(xy,float4((current+previous)*0.5,generated.a));
++                return;
++            }
++        }
++    }
++
++    // A rotating tyre can have very different velocities within a few pixels.
++    // Reject foreign colour only if both real frames and adjacent pixels
++    // support the local surface. Keep genuine moving detail on coherent flow.
++    float excursion = Peak(abs(generated.rgb-clamped));
++    float agreement = Peak(high-low);
++    [branch] if (wheelVotes < 3 && z > 0 && abs(prevZ-z) < 0.075*z && speed > 2 &&
++                 excursion > 0.033 && agreement < 0.10)
++    {
++        float stepSize = clamp(DisplaySize.y * 0.004, 3.0, 12.0);
++        float2 d = float2(stepSize,0);
++        float variation = max(length(MotionAt(p+d)-MotionAt(p-d)),
++                              length(MotionAt(p+d.yx)-MotionAt(p-d.yx)));
++        float strength = smoothstep(5,16,variation);
++        if (strength > 0)
++        {
++            float3 mid = 0.5*(current+previous);
++            float tolerance = 0.045 + 0.065*Peak(high);
++            uint votes = 0;
++            const int2 axes[4] = { int2(-2,0),int2(2,0),int2(0,-2),int2(0,2) };
++            [unroll] for (int j=0; j<4; ++j)
++            {
++                int2 sampleAt = clamp(xy+axes[j],0,int2(DisplaySize)-1);
++                float3 n = Color.Load(int3(sampleAt,0)).rgb;
++                float3 o = PreviousColor.Load(int3(sampleAt,0)).rgb;
++                votes += uint(max(Peak(abs(n-mid)),Peak(abs(o-mid))) < tolerance);
++            }
++            if (votes >= 2)
++            {
++                float weight = strength * smoothstep(0.033,0.085,excursion) *
++                               (1-smoothstep(0.055,0.10,agreement));
++                generated.rgb = lerp(generated.rgb,clamped,weight);
++                StorePixel(xy, generated);
++                if (weight >= 0.99)
++                    return;
++            }
++        }
++    }
++
++    float2 vehicleShift = BodyTranslation();
++    [branch] if (wheelVotes >= 3 && motionCount >= 2 &&
++                 (length(vehicleShift) > 6.0 || wheelVotes >= 9 || speed > 12))
++    {
++        float2 source = p - 0.5 * vehicleShift;
++        if (Inside(source) && (HasInterface == 0 || !UiCovered(source)))
++        {
++            // Fade out the tile vote on coherent ground beyond the wheel.
++            float2 dx = MotionAt(p+float2(9,0)) - MotionAt(p-float2(9,0));
++            float2 dy = MotionAt(p+float2(0,9)) - MotionAt(p-float2(0,9));
++            // Tile votes only locate a potential wheel. Require local rotation
++            // and consistent surface depth before replacing a pixel. Never
++            // translate the entire 8x8 block onto the road or bodywork.
++            float rotation = smoothstep(3,18,min(-dx.x,-dy.y)*2);
++            // At the rim a centred derivative can straddle bodywork and
++            // rotating rubber. Test each side independently. Only expand
++            // coverage for fast relative motion near a confirmed axle.
++            float relativeSpeed = length(mv-vehicleShift);
++            [branch] if (relativeSpeed > 8 && rotation < 1)
++            {
++                float2 h = float2(7,0);
++                float2 acrossX = float2(MotionAt(p-h).x-mv.x, mv.x-MotionAt(p+h).x);
++                float2 acrossY = float2(MotionAt(p-h.yx).y-mv.y, mv.y-MotionAt(p+h.yx).y);
++                float inward = min(max(acrossX.x,acrossX.y),max(acrossY.x,acrossY.y));
++                float spin = smoothstep(1.5,4.0,inward);
++                // Reject paint bleeding onto a fast rim even when one side
++                // of the rotation field ends at the silhouette.
++                float excess = Peak(abs(generated.rgb-clamped)/scale);
++                float bleed = smoothstep(0.18,0.45,excess) *
++                              smoothstep(0.20,0.50,max(length(dx),length(dy))/relativeSpeed);
++                rotation = max(rotation, smoothstep(8,24,relativeSpeed)*max(spin,bleed));
++            }
++            float2 past = p + 0.5 * vehicleShift;
++            if (rotation > 0 && z > 0 && Inside(past) &&
++                (HasInterface == 0 || !UiCovered(past)))
++            {
++                float nowZ = CurrentDepth.Load(int3(RenderPixel(source),0));
++                float pastZ = PreviousDepth.Load(int3(RenderPixel(past),0));
++                float gap = max(abs(nowZ - pastZ),abs(z - nowZ)) / max(z,1e-6);
++                float confidence = rotation * (1-smoothstep(0.025,0.09,gap));
++                if (confidence > 0.02)
++                {
++                    float3 wheel = Bilinear(Color,source);
++                    StorePixel(xy,float4(lerp(generated.rgb,wheel,confidence),generated.a));
++                    return;
++                }
++            }
++        }
++    }
++
++    // Recover corrupt midpoints on coherent surfaces, never across a
++    // silhouette. Both reprojected endpoints must independently agree.
++    [branch] if (z > 0 && speed > 5 && speed < DisplaySize.y*0.25 &&
++                 abs(prevZ-z) < 0.05*z && Peak(abs(generated.rgb-clamped)) > 0.055)
++    {
++        float2 q = p - 0.5*mv, r = p + 0.5*mv;
++        if (Inside(q) && Inside(r) && length(MotionAt(q)+MotionAt(r)-2*mv) < 2.0 &&
++            length(MotionAt(q)-mv) < max(3.0,0.12*speed) &&
++            abs(CurrentDepth.Load(int3(RenderPixel(q),0)) -
++                PreviousDepth.Load(int3(RenderPixel(r),0))) < 0.025*z)
++        {
++            float3 first = Bilinear(Color,q), second = Bilinear(PreviousColor,r);
++            float3 expected = (first+second)*0.5;
++            if (Peak(abs(first-second)) < 0.025 &&
++                (HasInterface == 0 || (!UiCovered(q) && !UiCovered(r))))
++            {
++                // Both samples confirm the moving feature, even if it is
++                // outside the range at the unwarped screen coordinate.
++                if (Peak(abs(expected-generated.rgb)) < 0.025)
++                    return;
++                if (Peak(abs(expected-generated.rgb)) > 0.075 &&
++                    Peak(abs(expected-clamp(expected,low,high))) < 0.025)
++                {
++                    StorePixel(xy, float4(expected,generated.a));
++                    return;
++                }
++            }
++        }
++    }
++
++    if (all(clamped == generated.rgb))
++        return;
++    if (z <= 0.0 || abs(prevZ - z) >= 0.07 * z || !all(isfinite(mv)))
++        return;
++
++    [branch] if (speed > 6 && abs(prevZ-z) < 0.025*z &&
++                 Peak(abs(generated.rgb-clamped)) > 0.015)
++    {
++        float confidence = 0;
++        EvaluateShadow(confidence,p,mv,z,current,previous,generated.rgb);
++        if (confidence > 0)
++        {
++            StorePixel(xy, float4(lerp(generated.rgb,clamped,confidence),generated.a));
++            return;
++        }
++    }
++
++    // A background texel newly revealed behind a vehicle can carry
++    // foreground colour from the earlier frame. Check for a slower, nearer
++    // surface along its trajectory, and confirm the visible background.
++    [branch] if (speed > 14 && abs(prevZ-z) < 0.045*z &&
++                 Peak(abs(generated.rgb-clamped)) > 0.025 && Peak(abs(current-previous)) < 0.18)
++    {
++        float2 behind = p + 0.45*mv;
++        float2 clear = p - 0.35*mv;
++        if (Inside(behind) && Inside(clear) &&
++            CurrentDepth.Load(int3(RenderPixel(behind),0)) > z*1.10 &&
++            length(MotionAt(behind)) < 0.5*speed &&
++            Peak(abs(Bilinear(Color,clear)-current)) < 0.08 &&
++            (HasInterface == 0 || !UiCovered(clear)))
++        {
++            StorePixel(xy, float4(clamped,generated.a));
++            return;
++        }
++    }
++
++    // At a tyre/road boundary either side may move in screen space.
++    // Reject a stray interpolated sample only where the two real frames
++    // agree locally and there is a competing motion field nearby.
++    [branch] if (Peak(abs(current - previous) / scale) < 0.20 &&
++                 Peak(abs(generated.rgb - clamped) / scale) > 0.10 &&
++                 abs(prevZ - z) < 0.035 * z)
++    {
++        float2 a = p - 0.5 * mv, b = p + 0.5 * mv;
++        bool matched = Inside(a) && Inside(b) &&
++            Peak(abs(Bilinear(Color, a) - generated.rgb) / scale) < 0.06 &&
++            Peak(abs(Bilinear(PreviousColor, b) - generated.rgb) / scale) < 0.06;
++        [branch] if (!matched)
++        {
++            const int2 axes[4] = { int2(1,0), int2(-1,0), int2(0,1), int2(0,-1) };
++            float radius = clamp(speed * 0.4, 6.0, DisplaySize.y * 0.025);
++            [loop] for (int i = 0; i < 4; ++i)
++            {
++                float2 q = p + axes[i] * radius;
++                if (!Inside(q))
++                    continue;
++                int2 neighbor = RenderPixel(q);
++                float otherZ = CurrentDepth.Load(int3(neighbor, 0));
++                float2 other = Motion.Load(int3(neighbor,0)) * MotionToDisplayPixels;
++                if (otherZ <= 0 || abs(otherZ - z) > 0.25 * z ||
++                    length(other - mv) < max(6.0, 0.55 * speed))
++                    continue;
++                float2 adjacent = Motion.Load(int3(RenderPixel(q - axes[i] * 2.0),0)) * MotionToDisplayPixels;
++                if (length(other - adjacent) < 0.25 * length(other - mv) &&
++                    EndpointsAgree(xy - axes[i] * 2, 0.20))
++                {
++                    StorePixel(xy, float4(clamped, generated.a));
++                    return;
++                }
++            }
++        }
++    }
++    if (speed <= 3.0)
++        return;
++
++    // Bound only implausible interpolated colours. Retain the moving tread
++    // and road markings if either endpoint supports the midpoint sample.
++    [branch] if (speed > 5.0 && abs(prevZ - z) < 0.035 * z &&
++        Peak(abs(current - previous) / scale) < 0.32 &&
++        Peak(abs(generated.rgb - clamped) / scale) > 0.12)
++    {
++        float2 a = p - 0.5 * mv, b = p + 0.5 * mv;
++        if (Inside(a) && Inside(b) && ContactBoundary(p, mv, z))
++        {
++            float3 first = Bilinear(Color, a);
++            float3 second = Bilinear(PreviousColor, b);
++            if (Peak(abs(first - second) / scale) > 0.25 &&
++                Peak(abs(first - generated.rgb) / scale) > 0.08 &&
++                Peak(abs(second - generated.rgb) / scale) > 0.08)
++            {
++                StorePixel(xy, float4(clamped, generated.a));
++                return;
++            }
++        }
++    }
++
++    if (speed > 15.0 && abs(prevZ - z) < 0.05 * z &&
++        Peak(abs(current - previous)) < 0.09 && Peak(abs(clamped - generated.rgb)) > 0.004)
++    {
++        if (CrossesStableSurface(p, mv, z))
++        {
++            StorePixel(xy, float4(clamped, generated.a));
++            return;
++        }
++    }
++
++    float3 margin = 0.002 + 0.012 * max(abs(current), abs(previous));
++    float3 bounded = clamp(generated.rgb, low - margin, high + margin);
++    if (Peak(abs(current - previous) / scale) >= 0.5 || all(bounded == generated.rgb))
++        return;
++
++    uint support = uint(EndpointsAgree(xy + int2(-2,0), 0.38))
++                 + uint(EndpointsAgree(xy + int2( 2,0), 0.38))
++                 + uint(EndpointsAgree(xy + int2(0,-2), 0.38))
++                 + uint(EndpointsAgree(xy + int2(0, 2), 0.38));
++    if (support < 3)
++        return;
++
++    // Accurate midpoint reprojection wins over stationary-screen evidence. This
++    // matters on patterned roads where an authentic stripe can cross between frames.
++    float2 ac = p - 0.5 * mv, ap = p + 0.5 * mv;
++    if ((Inside(ac) && Peak(abs(Bilinear(Color, ac) - generated.rgb) / scale) < 0.004) ||
++        (Inside(ap) && Peak(abs(Bilinear(PreviousColor, ap) - generated.rgb) / scale) < 0.004))
++        return;
++    float2 cp = p - 0.5 * Motion.Load(int3(RenderPixel(ac), 0)) * MotionToDisplayPixels;
++    float2 op = cp + Motion.Load(int3(RenderPixel(cp), 0)) * MotionToDisplayPixels;
++    if (Inside(cp) && Inside(op))
++    {
++        float3 a = Bilinear(Color, cp), b = Bilinear(PreviousColor, op);
++        if (Peak(abs(a - b) / scale) < 0.30 && Peak(abs((a + b) * 0.5 - generated.rgb) / scale) < 0.15)
++            return;
++    }
++
++    // A planar background in reversed depth has approximately zero second
++    // difference. Search around the predicted footprint for a stable depth edge.
++    // Reject a genuinely crossing foreground whose own vector reaches this pixel.
++    bool foundBoundary = false;
++    bool fast = speed > 0.025 * min(DisplaySize.x, DisplaySize.y);
++    const float radii[4] = { 0.25, 0.5, 1.0, 1.5 };
++    [loop] for (int r = 0; r < 4; ++r)
++    {
++        [unroll] for (int axis = 0; axis < 2; ++axis)
++        {
++            float2 offset = radii[r] * (axis == 0 ? mv : float2(-mv.y,mv.x));
++            [unroll] for (int side = 0; side < 2; ++side)
++            {
++                float2 a = p + (side == 0 ? offset : -offset);
++                float2 b = 2.0 * p - a;
++                int2 ai = RenderPixel(a);
++                float za = CurrentDepth.Load(int3(ai, 0));
++                float zaOld = PreviousDepth.Load(int3(ai, 0));
++                float zb = CurrentDepth.Load(int3(RenderPixel(b), 0));
++                float2 va = Motion.Load(int3(ai, 0)) * MotionToDisplayPixels;
++                if (za > 1.08*z && length(a + 0.5 * va - p) <= max(4.0, 0.05*speed))
++                {
++                    int2 pixel = clamp(int2(a+0.5), 0, int2(DisplaySize)-1);
++                    float3 cc = Color.Load(int3(pixel, 0)).rgb;
++                    if (Peak(abs(cc - generated.rgb) / max(0.05, max(abs(cc), abs(generated.rgb)))) < 0.18)
++                        return;
++                }
++                if (Inside(a) && Inside(b) && abs(za + zb - 2*z) > 0.035*z &&
++                    abs(za - zaOld) < 0.06 * zaOld && (fast || length(va) < max(3.0, 0.15*speed)))
++                    foundBoundary = true;
++            }
++        }
++    }
++    if (foundBoundary)
++        StorePixel(xy, float4(bounded, generated.a));
++}
+diff --git a/FrameGenNGEngine/framegen/ffx/BeamMotionVk.hlsl b/FrameGenNGEngine/framegen/ffx/BeamMotionVk.hlsl
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/framegen/ffx/BeamMotionVk.hlsl
+@@ -0,0 +1,71 @@
++
++struct Params { uint2 display; uint2 render; float2 scale; uint hasUI; uint format; };
++[[vk::push_constant]] Params constants;
++#define DisplaySize constants.display
++#define RenderSize constants.render
++#define MotionToDisplayPixels constants.scale
++#define HasInterface constants.hasUI
++#define Format constants.format
++Texture2D<float2> Velocity : register(t0);
++Texture2D<float> Depth : register(t1);
++Texture2D<float> PreviousDepth : register(t2);
++RWByteAddressBuffer Target : register(u0);
++void StoreVelocity(uint2 p, float2 v)
++{
++    uint2 h = f32tof16(v);
++    Target.Store(4*(p.y*constants.display.x+p.x), h.x | (h.y<<16));
++}
++
++// BeamNG supplies current-to-previous vectors and reversed depth. For a
++// newly revealed patch of road, the previous sample may be on the car.
++// Bound only these trajectories to their last visible background sample.
++[numthreads(16, 16, 1)]
++void CSMain(uint3 id : SV_DispatchThreadID)
++{
++    if (any(id.xy >= constants.display))
++        return;
++    int2 p = id.xy;
++    float2 native = Velocity[p];
++    float2 delta = native * constants.scale;
++    float speed2 = dot(delta, delta);
++    StoreVelocity(p, native);
++    if (speed2 < 16 || !all(isfinite(delta)))
++        return;
++    float z = Depth[p];
++    if (z <= 0)
++        return;
++    // On flat ground reversed depth is affine in screen coordinates.
++    // Estimate its gradient on the visible side of the motion boundary.
++    float stride = min(0.25, 4.0 * rsqrt(speed2));
++    int2 behind = round(p - delta * stride);
++    if (any(behind < 0) || any(behind >= int2(constants.display)))
++        return;
++    float2 prior = Velocity[behind] * constants.scale;
++    if (length(prior - delta) > 0.2 * sqrt(speed2))
++        return;
++    float slope = (z - Depth[behind]) / stride;
++    // A long road trajectory can merely pass through a silhouette. Only
++    // shorten it if its endpoint was actually hidden in the previous frame.
++    int2 endPixel = round(p + delta);
++    if (any(endPixel < 0) || any(endPixel >= int2(constants.display)))
++        return;
++    float projectedDepth = z + slope;
++    if (projectedDepth <= 0 || PreviousDepth[endPixel] <= max(z, projectedDepth) * 1.015)
++        return;
++    [loop] for (int i = 1; i <= 8; ++i)
++    {
++        float t = i / 8.0;
++        int2 q = round(p + delta * t);
++        if (any(q < 0) || any(q >= int2(constants.display)))
++            break;
++        float2 candidate = Velocity[q] * constants.scale;
++        float expected = z + slope * t;
++        if (expected > 0 && Depth[q] > expected * 1.015 &&
++            PreviousDepth[q] > expected * 1.015 &&
++            dot(candidate, candidate) < 0.09 * speed2)
++        {
++            StoreVelocity(p, native * (t - 0.125));
++            return;
++        }
++    }
++}

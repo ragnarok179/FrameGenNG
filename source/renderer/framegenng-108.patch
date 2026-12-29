@@ -1,0 +1,3275 @@
+diff --git a/FrameGenNGEngine/dllmain.cpp b/FrameGenNGEngine/dllmain.cpp
+--- a/FrameGenNGEngine/dllmain.cpp
++++ b/FrameGenNGEngine/dllmain.cpp
+@@ -912,7 +912,12 @@
+         LOG_DEBUG("Check for d3d12");
+         HMODULE d3d12Module = nullptr;
+         d3d12Module = GetDllNameWModule(&dx12NamesW);
+-        if (Config::Instance()->OverlayMenu.value_or_default() && d3d12Module != nullptr)
++        // FSR needs descriptor heaps created before the first swapchain,
++        // even with the OptiScaler menu disabled. Never force-load D3D12.
++        const bool trackFsrUI = State::Instance().activeFgOutput == FGOutput::FSRFG &&
++                                State::Instance().activeFgInput == FGInput::Upscaler &&
++                                Config::Instance()->FGHUDFix.value_or_default();
++        if (d3d12Module != nullptr && (Config::Instance()->OverlayMenu.value_or_default() || trackFsrUI))
+         {
+             LOG_DEBUG("d3d12.dll already in memory");
+             D3d12Proxy::Init(d3d12Module);
+@@ -1419,10 +1424,51 @@
+     printQuirks(quirks);
+ }
+ 
++// CEF launches the same executable for UI rendering, GPU and utility tasks.
++// Only the game should initialize the frame generator and its graphics hooks.
++static bool IsBeamNgUiChild(std::wstring_view exe, std::wstring_view args)
++{
++    if (exe != L"beamng.drive.x64.exe")
++        return false;
++
++    while (!args.empty())
++    {
++        const auto start = args.find_first_not_of(L" \t");
++        if (start == std::wstring_view::npos)
++            break;
++        args.remove_prefix(start);
++        bool quoted = false;
++        size_t end = 0;
++        for (; end < args.size(); ++end)
++        {
++            if (args[end] == L'"')
++                quoted = !quoted;
++            if (!quoted && (args[end] == L' ' || args[end] == L'\t'))
++                break;
++        }
++        auto token = args.substr(0, end);
++        args.remove_prefix(end);
++        if (token.size() >= 2 && token.front() == L'"' && token.back() == L'"')
++            token = token.substr(1, token.size() - 2);
++        if (token == L"--")
++            break;
++        if (token == L"--type=renderer" || token == L"--type=gpu-process" ||
++            token == L"--type=utility" || token == L"--type=crashpad-handler")
++            return true;
++    }
++    return false;
++}
++
+ void CheckForExcludedProcess()
+ {
+     std::wstring exeLower = Util::ExePath().filename().wstring();
+     std::transform(exeLower.begin(), exeLower.end(), exeLower.begin(), ::towlower);
++
++    if (IsBeamNgUiChild(exeLower, GetCommandLineW()))
++    {
++        _passThruMode = true;
++        return;
++    }
+ 
+     // If target process is set, only that process is hooked
+     if (Config::Instance()->TargetProcess.has_value())
+@@ -1490,7 +1536,9 @@
+     // TODO: dxvk deadlocks when the game and identify gpu calls create at the same time
+     // Sleep(1000);
+ 
++    LOG_DEBUG("Startup20 GPU probe begin tid={}", GetCurrentThreadId());
+     auto primaryGpu = IdentifyGpu::getPrimaryGpu();
++    LOG_DEBUG("Startup20 GPU probe complete tid={}", GetCurrentThreadId());
+ 
+     // We don't yet know if the GPU supports FSR 4 so hook any AMD
+     if (primaryGpu.vendorId == VendorId::AMD)
+@@ -1930,6 +1978,9 @@
+     }
+ 
+     case DLL_PROCESS_DETACH:
++        if (_passThruMode)
++            return TRUE;
++
+         State::Instance().isShuttingDown = true;
+ 
+         // Unhooking and cleaning stuff causing issues during shutdown.
+diff --git a/FrameGenNGEngine/framegen/ffx/FsrCapture_Dx12.h b/FrameGenNGEngine/framegen/ffx/FsrCapture_Dx12.h
+--- a/FrameGenNGEngine/framegen/ffx/FsrCapture_Dx12.h
++++ b/FrameGenNGEngine/framegen/ffx/FsrCapture_Dx12.h
+@@ -106,32 +106,36 @@
+             return true;
+         if (_fence || (_submitted != 0 && !_finished))
+             return false;
++        const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
++                          (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 &&
++                          (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
++        const bool pressed = down && !_hotkeyDown;
++        _hotkeyDown = down;
++        DWORD foregroundProcess = 0;
++        if (pressed)
++            GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
++
++        bool requested = false;
+         const auto now = GetTickCount64();
+         if (now >= _nextRequestCheck)
+         {
+             _nextRequestCheck = now + 250;
+             static const auto request = Util::ExePath().parent_path() / L"FrameGenNG" / L"logs" / L"fsr-capture.request";
+-            if (DeleteFileW(request.c_str()))
+-            {
+-                _finished = false;
+-                _submitted = 0;
+-                _outputFenceQueued = false;
+-                return true;
+-            }
+-        }
+-        if (_finished)
+-            return false;
+-        DWORD foregroundProcess = 0;
+-        GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
+-        return foregroundProcess == GetCurrentProcessId() &&
+-               (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
+-               (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 &&
+-               (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
++            requested = DeleteFileW(request.c_str()) != FALSE;
++        }
++        if (!requested && foregroundProcess != GetCurrentProcessId())
++            return false;
++
++        // Only rearm after Poll has retired the previous GPU readbacks.
++        _finished = false;
++        _submitted = 0;
++        _outputFenceQueued = false;
++        return true;
+     }
+ 
+     bool Record(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12GraphicsCommandList* list,
+                 IDXGISwapChain* swapchain,
+-                const ffxDispatchDescFrameGenerationPrepare& input, D3D12_RESOURCE_STATES motionState,
++                const ffxDispatchDescFrameGenerationPrepareV2& input, D3D12_RESOURCE_STATES motionState,
+                 D3D12_RESOURCE_STATES depthState, ID3D12Resource* hudless, D3D12_RESOURCE_STATES hudlessState)
+     {
+         if (_submitted != 0 && input.frameID != _frames[0].id + 1)
+@@ -269,7 +273,12 @@
+     {
+         const auto directory = Util::ExePath().parent_path() / L"FrameGenNG" / L"logs";
+         std::filesystem::create_directories(directory);
+-        const auto path = directory / L"fsr-capture.bin";
++        // Preserve the original filename for the first capture. Reuse four
++        // bounded slots and publish only completed readbacks.
++        static constexpr std::array<const wchar_t*, 4> names {
++            L"fsr-capture.bin", L"fsr-capture-2.bin", L"fsr-capture-3.bin", L"fsr-capture-4.bin"
++        };
++        const auto path = directory / names[_nextSlot];
+         const auto temporary = directory / L"fsr-capture.partial";
+         std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+         file << "FrameGenNG FSR DX12 capture 2\n";
+@@ -302,8 +311,9 @@
+             Abort("could not finalize the capture file");
+             return;
+         }
+-        LOG_INFO("FSR capture saved for frames {} and {} (generated output: {}).",
++        LOG_INFO("FSR capture saved in slot {} for frames {} and {} (generated output: {}).", _nextSlot + 1,
+                  _frames[0].id, _frames[1].id, static_cast<bool>(_generated.readback));
++        _nextSlot = (_nextSlot + 1) % names.size();
+     }
+ 
+     ComPtr<ID3D12Fence> _fence;
+@@ -313,6 +323,8 @@
+     ULONGLONG _nextRequestCheck = 0;
+     ID3D12CommandQueue* _queue = nullptr;
+     IDXGISwapChain* _swapchain = nullptr;
++    size_t _nextSlot = 0;
++    bool _hotkeyDown = false;
+     unsigned _submitted = 0;
+     bool _finished = false;
+     bool _outputFenceQueued = false;
+diff --git a/FrameGenNGEngine/framegen/ffx/FsrDisocclusion.h b/FrameGenNGEngine/framegen/ffx/FsrDisocclusion.h
+--- a/FrameGenNGEngine/framegen/ffx/FsrDisocclusion.h
++++ b/FrameGenNGEngine/framegen/ffx/FsrDisocclusion.h
+@@ -11,12 +11,14 @@
+ Texture2D<float> PreviousDepth : register(t2);
+ Texture2D<float> CurrentDepth : register(t3);
+ Texture2D<float4> PreviousColor : register(t4);
++Texture2D<float4> Interface : register(t5);
+ RWTexture2D<float4> Generated : register(u0);
+ cbuffer Dimensions : register(b0)
+ {
+     uint2 DisplaySize;
+     uint2 RenderSize;
+     float2 MotionToDisplayPixels;
++    uint HasInterface;
+ };
+ 
+ int2 RenderPixel(float2 p)
+@@ -43,21 +45,218 @@
+     return Peak(abs(a - b) / max(0.035, max(abs(a), abs(b)))) < tolerance;
+ }
+ 
+-[numthreads(8, 8, 1)]
+-void CSMain(uint3 id : SV_DispatchThreadID)
+-{
++// A road vector can project back onto a screen-stationary vehicle. Check
++// motion as well as depth because the tyre and road meet at the same depth.
++bool CrossesStableSurface(float2 p, float2 mv, float depth)
++{
++    [loop] for (int stepIndex = 1; stepIndex <= 6; ++stepIndex)
++    {
++        float2 samplePosition = p + (0.25 * stepIndex) * mv;
++        if (!Inside(samplePosition))
++            break;
++        int2 coord = RenderPixel(samplePosition);
++        float2 other = Motion.Load(int3(coord, 0)) * MotionToDisplayPixels;
++        if (dot(other, other) >= 0.09 * dot(mv, mv) || !all(isfinite(other)))
++            continue;
++        float z = CurrentDepth.Load(int3(coord, 0));
++        float previousZ = PreviousDepth.Load(int3(coord, 0));
++        if (z > 0.75 * depth && abs(z - previousZ) < 0.09 * z)
++            return true;
++    }
++    return false;
++}
++
++
++// At a rolling contact patch the road and tyre have almost equal depth.
++// Look for a persistent motion discontinuity rather than a stationary object.
++// Require a second sample inside the patch to reject isolated vector noise.
++bool ContactBoundary(float2 p, float2 v, float depth)
++{
++    float speed = length(v);
++    float2 axis = v / speed;
++    float2 normal = float2(-axis.y, axis.x);
++    float radius = clamp(speed * 0.55, 5.0, 0.025 * DisplaySize.y);
++    bool contact = false;
++    [loop] for (int i = 0; i < 4; ++i)
++    {
++        float2 ray = (i < 2 ? axis : normal) * ((i & 1) ? -1.0 : 1.0);
++        float2 q = p + radius * ray;
++        if (!Inside(q))
++            continue;
++        int2 pixel = RenderPixel(q);
++        float z = CurrentDepth.Load(int3(pixel, 0));
++        if (abs(z - depth) > 0.10 * depth || abs(PreviousDepth.Load(int3(pixel, 0)) - z) > 0.035 * z)
++            continue;
++        float2 other = Motion.Load(int3(pixel, 0)) * MotionToDisplayPixels;
++        if (!all(isfinite(other)) || length(other - v) < max(5.0, speed * 0.65))
++            continue;
++        float2 nearby = Motion.Load(int3(RenderPixel(q - 2.5 * ray), 0)) * MotionToDisplayPixels;
++        if (length(nearby - other) < 0.25 * length(other - v))
++        {
++            contact = true;
++            break;
++        }
++    }
++    return contact;
++}
++
++float2 MotionAt(float2 p)
++{
++    return Motion.Load(int3(RenderPixel(p), 0)) * MotionToDisplayPixels;
++}
++
++// Linear wheel motion collapses around the axle. Estimate the translation
++// of the vehicle from coherent samples above it before testing rotation.
++groupshared int2 motionSum;
++groupshared uint motionCount;
++groupshared uint wheelVotes;
++groupshared uint nearestBody;
++
++void SampleBody(float2 center, float2 lane)
++{
++    float2 q = center + float2((lane.x-3.5)*0.018, -0.013 - 0.019 * lane.y) * DisplaySize.y;
++    float2 v = MotionAt(q);
++    float2 above = q - float2(0,16);
++    float depth = CurrentDepth.Load(int3(RenderPixel(center),0));
++    float z = CurrentDepth.Load(int3(RenderPixel(q),0));
++    float dz = CurrentDepth.Load(int3(RenderPixel(above),0)) - z;
++    bool valid = Inside(above) && abs(z-depth) < depth*0.45 && abs(dz) < 0.021*z &&
++        length(v - MotionAt(above)) < 6.0 && length(v - MotionAt(q+float2(12,0))) < 7.0 &&
++        length(v) < 0.15 * DisplaySize.y;
++    if (valid)
++        InterlockedMax(nearestBody, asuint(z));
++    GroupMemoryBarrierWithGroupSync();
++    if (valid && z > 0.85 * asfloat(nearestBody))
++    {
++        InterlockedAdd(motionSum.x, int(v.x * 32));
++        InterlockedAdd(motionSum.y, int(v.y * 32));
++        InterlockedAdd(motionCount, 1);
++    }
++}
++
++float2 BodyTranslation()
++{
++    return motionCount >= 2 ? float2(motionSum) / (32.0 * max(1u, motionCount)) : 0.0;
++}
++
++void ClassifyTile(uint2 pixel, uint2 lane)
++{
++    if (all(lane == 0))
++    {
++        wheelVotes = 0;
++        motionSum = 0;
++        motionCount = 0;
++        nearestBody = 0;
++    }
++    GroupMemoryBarrierWithGroupSync();
++    float2 center = float2(pixel - lane) + 3.5;
++    float2 spread = (float2(lane) - 3.5) * 8.0;
++    // Require compression along both axes. Road perspective alone can
++    // contract one axis, even more so with a low chase camera.
++    float2 sampleWheel = center + spread * 1.9;
++    float2 dx = MotionAt(sampleWheel + float2(10,0)) - MotionAt(sampleWheel - float2(10,0));
++    float2 dy = MotionAt(sampleWheel + float2(0,10)) - MotionAt(sampleWheel - float2(0,10));
++    if (dx.x < -12.0 && dy.y < -12.0 &&
++        length(dx + float2(40,0)) < 36.0 && length(dy + float2(0,40)) < 36.0)
++        InterlockedAdd(wheelVotes, 1);
++    GroupMemoryBarrierWithGroupSync();
++    // The branch is uniform across the group after the barrier.
++    [branch] if (wheelVotes >= 3)
++    {
++        SampleBody(center, float2(lane));
++        GroupMemoryBarrierWithGroupSync();
++    }
++}
++
++bool UiCovered(float2 uiPoint)
++{
++    // Match the browser's bilinear coverage at output pixel centres.
++    uint2 size;
++    Interface.GetDimensions(size.x, size.y);
++    float2 at = (uiPoint + 0.5) * float2(size) / float2(DisplaySize) - 0.5;
++    int2 origin = int2(floor(at));
++    int2 last = int2(size) - 1;
++    int2 loUI = clamp(origin, 0, last);
++    int2 hiUI = clamp(origin + 1, 0, last);
++    float2 f = frac(at);
++    float alpha = lerp(lerp(Interface.Load(int3(loUI, 0)).a,
++                Interface.Load(int3(hiUI.x,loUI.y,0)).a, f.x),
++               lerp(Interface.Load(int3(loUI.x,hiUI.y,0)).a,
++                Interface.Load(int3(hiUI,0)).a, f.x), f.y);
++    return alpha >= 0.5 / 255.0;
++}
++
++// A moving shadow is not attached to the road's motion vectors. Require
++// agreement across real frames AND a light/dark split along the ground path.
++// A genuine painted stripe should agree after motion compensation.
++void EvaluateShadow(out float weight, float2 p, float2 v, float depth, float3 now, float3 past, float3 guess)
++{
++    weight = 0.0;
++    float3 err = guess - 0.5*(now+past);
++    if (err.r*err.g <= 0 || err.r*err.b <= 0)
++        return;
++    float contrast = max(0.08,Peak(max(now,past)));
++    float agreement = Peak(abs(now-past)) / contrast;
++    if (agreement >= 0.32 || Peak(abs(err)) < 0.045*contrast)
++        return;
++
++    // Check both sides beyond the midpoint. The shadow itself has no depth edge.
++    float2 q = p - 0.78 * v, r = p + 0.78 * v;
++    if (!Inside(q) || !Inside(r))
++        return;
++    float z1 = CurrentDepth.Load(int3(RenderPixel(q),0));
++    float z2 = CurrentDepth.Load(int3(RenderPixel(r),0));
++    if (abs(z1 + z2 - 2*depth) > 0.04 * depth || min(z1,z2) < 0.6 * depth)
++        return;
++    if (HasInterface != 0 && (UiCovered(q) || UiCovered(r)))
++        return;
++    float3 left = Bilinear(Color,q), right = Bilinear(PreviousColor,r);
++    // A narrow shadow can fit between the two outer probes.
++    float3 l = Bilinear(Color,p-0.5*v), h = Bilinear(PreviousColor,p+0.5*v);
++    if (Peak(abs(l-h)) > Peak(abs(left-right)) && dot(err,l+h-now-past) > 0 &&
++        (HasInterface == 0 || (!UiCovered(p-0.5*v) && !UiCovered(p+0.5*v))))
++    {
++        left = l;
++        right = h;
++    }
++    float3 difference = left - right;
++    float3 spread = abs(difference);
++    float split = min(spread.r,min(spread.g,spread.b)) / contrast;
++    if (split < 0.1 || difference.r*difference.g <= 0 || difference.r*difference.b <= 0 ||
++        dot(err,left+right-now-past) <= 0)
++        return;
++    // Do not flatten a real moving feature visible in both reprojected samples.
++    if (Peak(abs(l-h)) < 0.065*contrast && Peak(abs(l+h-2*guess)) < 0.07*contrast)
++        return;
++    weight = smoothstep(0.10,0.22,split)*(1-smoothstep(0.15,0.32,agreement));
++}
++
++)hlsl"
++R"hlsl([numthreads(8, 8, 1)]
++void CSMain(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID)
++{
++    ClassifyTile(id.xy, lane.xy);
+     if (any(id.xy >= DisplaySize))
+         return;
+     int2 xy = int2(id.xy);
+     float3 current = Color.Load(int3(xy, 0)).rgb;
+     float3 previous = PreviousColor.Load(int3(xy, 0)).rgb;
+     float3 scale = max(0.035, max(abs(current), abs(previous)));
+-    if (Peak(abs(current - previous) / scale) >= 0.5)
+-        return;
+     float4 generated = Generated[xy];
+-    float3 margin = 0.002 + 0.012 * max(abs(current), abs(previous));
+-    float3 bounded = clamp(generated.rgb, min(current, previous) - margin, max(current, previous) + margin);
+-    if (!all(isfinite(bounded)) || all(bounded == generated.rgb))
++    // Reuse BeamNG's actual composite, including its HDR white level.
++    // Avoid a second source-over operation on translucent panels.
++    if (HasInterface != 0)
++    {
++        if (UiCovered(float2(xy)))
++        {
++            Generated[xy] = float4(current, generated.a);
++            return;
++        }
++    }
++    float3 low = min(current, previous);
++    float3 high = max(current, previous);
++    float3 clamped = clamp(generated.rgb, low, high);
++    if (!all(isfinite(generated.rgb)) || !all(isfinite(previous)) || !all(isfinite(current)))
+         return;
+ 
+     float2 p = float2(xy);
+@@ -66,7 +265,204 @@
+     float prevZ = PreviousDepth.Load(int3(center, 0));
+     float2 mv = Motion.Load(int3(center, 0)) * MotionToDisplayPixels;
+     float speed = length(mv);
+-    if (z <= 0.0 || abs(prevZ - z) >= 0.07 * z || !all(isfinite(mv)) || speed <= 3.0)
++
++    // A rotating tyre can have very different velocities within a few pixels.
++    // Reject foreign colour only if both real frames and adjacent pixels
++    // support the local surface. Keep genuine moving detail on coherent flow.
++    float excursion = Peak(abs(generated.rgb-clamped));
++    float agreement = Peak(high-low);
++    [branch] if (wheelVotes < 3 && z > 0 && abs(prevZ-z) < 0.075*z && speed > 2 &&
++                 excursion > 0.033 && agreement < 0.10)
++    {
++        float stepSize = clamp(DisplaySize.y * 0.004, 3.0, 12.0);
++        float2 d = float2(stepSize,0);
++        float variation = max(length(MotionAt(p+d)-MotionAt(p-d)),
++                              length(MotionAt(p+d.yx)-MotionAt(p-d.yx)));
++        float strength = smoothstep(5,16,variation);
++        if (strength > 0)
++        {
++            float3 mid = 0.5*(current+previous);
++            float tolerance = 0.045 + 0.065*Peak(high);
++            uint votes = 0;
++            const int2 axes[4] = { int2(-2,0),int2(2,0),int2(0,-2),int2(0,2) };
++            [unroll] for (int j=0; j<4; ++j)
++            {
++                int2 sampleAt = clamp(xy+axes[j],0,int2(DisplaySize)-1);
++                float3 n = Color.Load(int3(sampleAt,0)).rgb;
++                float3 o = PreviousColor.Load(int3(sampleAt,0)).rgb;
++                votes += uint(max(Peak(abs(n-mid)),Peak(abs(o-mid))) < tolerance);
++            }
++            if (votes >= 2)
++            {
++                float weight = strength * smoothstep(0.033,0.085,excursion) *
++                               (1-smoothstep(0.055,0.10,agreement));
++                generated.rgb = lerp(generated.rgb,clamped,weight);
++                Generated[xy] = generated;
++                if (weight >= 0.99)
++                    return;
++            }
++        }
++    }
++
++    float2 vehicleShift = BodyTranslation();
++    [branch] if (wheelVotes >= 3 && motionCount >= 2 &&
++                 (length(vehicleShift) > 6.0 || wheelVotes >= 9))
++    {
++        float2 source = p - 0.5 * vehicleShift;
++        if (Inside(source) && (HasInterface == 0 || !UiCovered(source)))
++        {
++            // Fade out the tile vote on coherent ground beyond the wheel.
++            float2 dx = MotionAt(p+float2(9,0)) - MotionAt(p-float2(9,0));
++            float2 dy = MotionAt(p+float2(0,9)) - MotionAt(p-float2(0,9));
++            float rotation = smoothstep(3,18,-dx.x-dy.y);
++            float confidence = max(rotation,smoothstep(2,6,float(wheelVotes)));
++            if (length(mv-vehicleShift) < 5 || wheelVotes >= 6)
++                confidence = 1;
++            float3 wheel = Bilinear(Color,source);
++            Generated[xy] = float4(lerp(generated.rgb,wheel,confidence),generated.a);
++            return;
++        }
++    }
++
++    // Recover corrupt midpoints on coherent surfaces, never across a
++    // silhouette. Both reprojected endpoints must independently agree.
++    [branch] if (z > 0 && speed > 5 && speed < DisplaySize.y*0.25 &&
++                 abs(prevZ-z) < 0.05*z && Peak(abs(generated.rgb-clamped)) > 0.055)
++    {
++        float2 q = p - 0.5*mv, r = p + 0.5*mv;
++        if (Inside(q) && Inside(r) && length(MotionAt(q)+MotionAt(r)-2*mv) < 2.0 &&
++            length(MotionAt(q)-mv) < max(3.0,0.12*speed) &&
++            abs(CurrentDepth.Load(int3(RenderPixel(q),0)) -
++                PreviousDepth.Load(int3(RenderPixel(r),0))) < 0.025*z)
++        {
++            float3 first = Bilinear(Color,q), second = Bilinear(PreviousColor,r);
++            float3 expected = (first+second)*0.5;
++            if (Peak(abs(first-second)) < 0.025 &&
++                (HasInterface == 0 || (!UiCovered(q) && !UiCovered(r))))
++            {
++                // Both samples confirm the moving feature, even if it is
++                // outside the range at the unwarped screen coordinate.
++                if (Peak(abs(expected-generated.rgb)) < 0.025)
++                    return;
++                if (Peak(abs(expected-generated.rgb)) > 0.075 &&
++                    Peak(abs(expected-clamp(expected,low,high))) < 0.025)
++                {
++                    Generated[xy] = float4(expected,generated.a);
++                    return;
++                }
++            }
++        }
++    }
++
++    if (all(clamped == generated.rgb))
++        return;
++    if (z <= 0.0 || abs(prevZ - z) >= 0.07 * z || !all(isfinite(mv)))
++        return;
++
++    [branch] if (speed > 6 && abs(prevZ-z) < 0.025*z &&
++                 Peak(abs(generated.rgb-clamped)) > 0.015)
++    {
++        float confidence = 0;
++        EvaluateShadow(confidence,p,mv,z,current,previous,generated.rgb);
++        if (confidence > 0)
++        {
++            Generated[xy] = float4(lerp(generated.rgb,clamped,confidence),generated.a);
++            return;
++        }
++    }
++
++    // A background texel newly revealed behind a vehicle can carry
++    // foreground colour from the earlier frame. Check for a slower, nearer
++    // surface along its trajectory, and confirm the visible background.
++    [branch] if (speed > 14 && abs(prevZ-z) < 0.045*z &&
++                 Peak(abs(generated.rgb-clamped)) > 0.025 && Peak(abs(current-previous)) < 0.18)
++    {
++        float2 behind = p + 0.45*mv;
++        float2 clear = p - 0.35*mv;
++        if (Inside(behind) && Inside(clear) &&
++            CurrentDepth.Load(int3(RenderPixel(behind),0)) > z*1.10 &&
++            length(MotionAt(behind)) < 0.5*speed &&
++            Peak(abs(Bilinear(Color,clear)-current)) < 0.08 &&
++            (HasInterface == 0 || !UiCovered(clear)))
++        {
++            Generated[xy] = float4(clamped,generated.a);
++            return;
++        }
++    }
++
++    // At a tyre/road boundary either side may move in screen space.
++    // Reject a stray interpolated sample only where the two real frames
++    // agree locally and there is a competing motion field nearby.
++    [branch] if (Peak(abs(current - previous) / scale) < 0.20 &&
++                 Peak(abs(generated.rgb - clamped) / scale) > 0.10 &&
++                 abs(prevZ - z) < 0.035 * z)
++    {
++        float2 a = p - 0.5 * mv, b = p + 0.5 * mv;
++        bool matched = Inside(a) && Inside(b) &&
++            Peak(abs(Bilinear(Color, a) - generated.rgb) / scale) < 0.06 &&
++            Peak(abs(Bilinear(PreviousColor, b) - generated.rgb) / scale) < 0.06;
++        [branch] if (!matched)
++        {
++            const int2 axes[4] = { int2(1,0), int2(-1,0), int2(0,1), int2(0,-1) };
++            float radius = clamp(speed * 0.4, 6.0, DisplaySize.y * 0.025);
++            [loop] for (int i = 0; i < 4; ++i)
++            {
++                float2 q = p + axes[i] * radius;
++                if (!Inside(q))
++                    continue;
++                int2 neighbor = RenderPixel(q);
++                float otherZ = CurrentDepth.Load(int3(neighbor, 0));
++                float2 other = Motion.Load(int3(neighbor,0)) * MotionToDisplayPixels;
++                if (otherZ <= 0 || abs(otherZ - z) > 0.25 * z ||
++                    length(other - mv) < max(6.0, 0.55 * speed))
++                    continue;
++                float2 adjacent = Motion.Load(int3(RenderPixel(q - axes[i] * 2.0),0)) * MotionToDisplayPixels;
++                if (length(other - adjacent) < 0.25 * length(other - mv) &&
++                    EndpointsAgree(xy - axes[i] * 2, 0.20))
++                {
++                    Generated[xy] = float4(clamped, generated.a);
++                    return;
++                }
++            }
++        }
++    }
++    if (speed <= 3.0)
++        return;
++
++    // Bound only implausible interpolated colours. Retain the moving tread
++    // and road markings if either endpoint supports the midpoint sample.
++    [branch] if (speed > 5.0 && abs(prevZ - z) < 0.035 * z &&
++        Peak(abs(current - previous) / scale) < 0.32 &&
++        Peak(abs(generated.rgb - clamped) / scale) > 0.12)
++    {
++        float2 a = p - 0.5 * mv, b = p + 0.5 * mv;
++        if (Inside(a) && Inside(b) && ContactBoundary(p, mv, z))
++        {
++            float3 first = Bilinear(Color, a);
++            float3 second = Bilinear(PreviousColor, b);
++            if (Peak(abs(first - second) / scale) > 0.25 &&
++                Peak(abs(first - generated.rgb) / scale) > 0.08 &&
++                Peak(abs(second - generated.rgb) / scale) > 0.08)
++            {
++                Generated[xy] = float4(clamped, generated.a);
++                return;
++            }
++        }
++    }
++
++    if (speed > 15.0 && abs(prevZ - z) < 0.05 * z &&
++        Peak(abs(current - previous)) < 0.09 && Peak(abs(clamped - generated.rgb)) > 0.004)
++    {
++        if (CrossesStableSurface(p, mv, z))
++        {
++            Generated[xy] = float4(clamped, generated.a);
++            return;
++        }
++    }
++
++    float3 margin = 0.002 + 0.012 * max(abs(current), abs(previous));
++    float3 bounded = clamp(generated.rgb, low - margin, high + margin);
++    if (Peak(abs(current - previous) / scale) >= 0.5 || all(bounded == generated.rgb))
+         return;
+ 
+     uint support = uint(EndpointsAgree(xy + int2(-2,0), 0.38))
+@@ -128,6 +524,8 @@
+         Generated[xy] = float4(bounded, generated.a);
+ }
+ 
++
++
+ )hlsl";
+ 
+ using Microsoft::WRL::ComPtr;
+@@ -150,11 +548,11 @@
+                                                                 sizeof(options))) &&
+                            options.CastingFullyTypedFormatSupported;
+         CD3DX12_DESCRIPTOR_RANGE ranges[2];
+-        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0);
++        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 0);
+         ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
+         CD3DX12_ROOT_PARAMETER parameters[2];
+         parameters[0].InitAsDescriptorTable(2, ranges);
+-        parameters[1].InitAsConstants(6, 0);
++        parameters[1].InitAsConstants(7, 0);
+         CD3DX12_ROOT_SIGNATURE_DESC signature;
+         signature.Init(2, parameters);
+         ComPtr<ID3DBlob> blob;
+@@ -167,7 +565,7 @@
+             return;
+         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&_fence))))
+             return;
+-        D3D12_DESCRIPTOR_HEAP_DESC heap { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 6,
++        D3D12_DESCRIPTOR_HEAP_DESC heap { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 7,
+                                          D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 };
+         for (auto& slot : _slots)
+         {
+@@ -186,6 +584,7 @@
+                 ReleaseDeferred(input.resource);
+             ReleaseDeferred(slot.heap);
+             ReleaseDeferred(slot.history);
++            ReleaseDeferred(slot.ui.resource);
+         }
+         ReleaseDeferred(_history);
+         ReleaseDeferred(_timerQueries);
+@@ -208,7 +607,7 @@
+ 
+     const char* Dispatch(ID3D12GraphicsCommandList* list, const std::array<Texture, 4>& inputs,
+                   ID3D12Resource* output, UINT width, UINT height, UINT renderWidth, UINT renderHeight,
+-                  float scaleX, float scaleY, UINT64 frameId, bool hudless, int transfer, ID3D12CommandQueue* queue)
++                  float scaleX, float scaleY, UINT64 frameId, bool hudless, int transfer, ID3D12CommandQueue* queue, const Texture& ui)
+     {
+         if (!_init || _failed || _pending != _signaled || output == nullptr)
+             return "pipeline unavailable or previous dispatch awaiting submission";
+@@ -299,6 +698,32 @@
+         }
+         CreateShaderResourceView(_device, _history.Get(), cpu, format, false);
+         cpu.ptr += stride;
++        slot.ui = {};
++        D3D12_SHADER_RESOURCE_VIEW_DESC view {};
++        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++        view.Texture2D.MipLevels = 1;
++        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++        if (ui.resource)
++        {
++            const auto desc = ui.resource->GetDesc();
++            const bool bgra = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS;
++            const bool rgba = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS;
++            const bool srgb = desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
++            if ((bgra || rgba || srgb) && canRead(desc) && desc.MipLevels == 1 &&
++                desc.Width >= 4 && desc.Height >= 4 &&
++                std::abs(double(desc.Width) * height - double(desc.Height) * width) <= double(width) + height)
++            {
++                slot.ui = ui;
++                if (srgb)
++                    view.Format = desc.Format;
++                else if (bgra)
++                    view.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++                Transition(list, slot.ui, false);
++            }
++        }
++        _device->CreateShaderResourceView(slot.ui.resource.Get(), &view, cpu);
++        cpu.ptr += stride;
+         CreateUnorderedAccessView(_device, output, cpu, 0, false);
+ 
+         const bool timePass = frameId % 120 == 0 && spdlog::default_logger()->should_log(spdlog::level::debug) &&
+@@ -313,12 +738,14 @@
+         list->SetDescriptorHeaps(1, heaps);
+         list->SetComputeRootSignature(_rootSignature);
+         list->SetComputeRootDescriptorTable(0, slot.heap->GetGPUDescriptorHandleForHeapStart());
+-        const struct { UINT width, height, renderWidth, renderHeight; float scaleX, scaleY; }
+-            constants { width, height, renderWidth, renderHeight, scaleX, scaleY };
+-        list->SetComputeRoot32BitConstants(1, 6, &constants, 0);
++        const struct { UINT width, height, renderWidth, renderHeight; float scaleX, scaleY; UINT hasInterface; }
++            constants { width, height, renderWidth, renderHeight, scaleX, scaleY, slot.ui.resource ? 1u : 0u };
++        list->SetComputeRoot32BitConstants(1, 7, &constants, 0);
+         list->SetPipelineState(_pipelineState);
+         list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+         list->ResourceBarrier(1, &uavBarrier);
++        if (slot.ui.resource)
++            Transition(list, slot.ui, true);
+         for (const auto& input : inputs)
+             Transition(list, input, true);
+         SaveCurrentColor(list, inputs[0]);
+@@ -414,6 +841,7 @@
+     {
+         ComPtr<ID3D12DescriptorHeap> heap;
+         ComPtr<ID3D12Resource> history;
++        Texture ui;
+         std::array<Texture, 4> inputs;
+         UINT64 fenceValue = 0;
+         UINT64 timedFrame = 0;
+diff --git a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp
+--- a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp
++++ b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.cpp
+@@ -9,11 +9,14 @@
+ #include <hudfix/Hudfix_Dx12.h>
+ #include <menu/menu_overlay_dx.h>
+ #include <misc/DeferredRelease.h>
++#include <misc/BeamNGHdrBridge.h>
+ 
+ #include <magic_enum.hpp>
+ #include <DirectXMath.h>
++#include "FsrPrepareV2.h"
+ #include "FsrCapture_Dx12.h"
+ #include "FsrDisocclusion.h"
++#include "FsrVisibilityMotion.h"
+ 
+ using namespace DirectX;
+ 
+@@ -526,32 +529,24 @@
+     bool dispatchResult = false;
+     if (retCode == FFX_API_RETURN_OK && _isActive)
+     {
+-        ffxCreateBackendDX12Desc backendDesc {};
+-        backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+-        backendDesc.device = _device;
+-
+-        ffxDispatchDescFrameGenerationPrepareCameraInfo dfgCameraData {};
+-        dfgCameraData.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO;
+-        dfgCameraData.header.pNext = &backendDesc.header;
+-
+-        std::memcpy(dfgCameraData.cameraPosition, _cameraPosition[fIndex], 3 * sizeof(float));
+-        std::memcpy(dfgCameraData.cameraUp, _cameraUp[fIndex], 3 * sizeof(float));
+-        std::memcpy(dfgCameraData.cameraRight, _cameraRight[fIndex], 3 * sizeof(float));
+-        std::memcpy(dfgCameraData.cameraForward, _cameraForward[fIndex], 3 * sizeof(float));
+-
+-        ffxDispatchDescFrameGenerationPrepare dfgPrepare {};
+-        dfgPrepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
+-
+-        // Hacky way but should do
+-        const float* cameraDataRaw = dfgCameraData.cameraPosition;
+-        bool cameraDataIsZeroed = std::all_of(cameraDataRaw, cameraDataRaw + 12, [](float v) { return v == 0.0f; });
+-
+-        // Don't link the camera struct if it's just all zeros
+-        // Specifically the driver upgrade dll is looking at this and falling back to FSR 3 FG
+-        if (cameraDataIsZeroed)
+-            dfgPrepare.header.pNext = &backendDesc.header;
+-        else
+-            dfgPrepare.header.pNext = &dfgCameraData.header;
++        ffxDispatchDescFrameGenerationPrepareV2 dfgPrepare {};
++        dfgPrepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
++        dfgPrepare.reset = !config->FGSkipReset.value_or_default() && _reset[fIndex] != 0;
++        // The FFX upscale entry point supplies lens parameters, not a world transform.
++        // Leave the optional basis empty unless a producer supplied this frame's pose.
++        const auto validAxis = [](const float* v) {
++            const float length2 = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
++            return std::abs(length2 - 1.0f) < 0.02f;
++        };
++        const auto* position = _cameraPosition[fIndex];
++        if (validAxis(_cameraForward[fIndex]) && validAxis(_cameraRight[fIndex]) &&
++            validAxis(_cameraUp[fIndex]) && std::all_of(position, position + 3, [](float x) { return std::isfinite(x); }))
++        {
++            std::copy_n(position, 3, dfgPrepare.cameraPosition);
++            std::copy_n(_cameraUp[fIndex], 3, dfgPrepare.cameraUp);
++            std::copy_n(_cameraRight[fIndex], 3, dfgPrepare.cameraRight);
++            std::copy_n(_cameraForward[fIndex], 3, dfgPrepare.cameraForward);
++        }
+ 
+         // Prepare command list
+         auto allocator = _fgCommandAllocator[fIndex];
+@@ -571,7 +566,7 @@
+ 
+         dfgPrepare.commandList = _fgCommandList[fIndex];
+         dfgPrepare.frameID = willDispatchFrame;
+-        dfgPrepare.flags = fgConfig.flags;
++        dfgPrepare.flags = 0;
+ 
+         D3D12_RESOURCE_STATES diagnosticMotionState {};
+         D3D12_RESOURCE_STATES diagnosticDepthState {};
+@@ -641,12 +636,65 @@
+                   dfgPrepare.cameraNear, dfgPrepare.cameraFar, dfgPrepare.cameraFovAngleVertical,
+                   dfgPrepare.frameTimeDelta, _reset[fIndex] != 0);
+ 
++        static std::atomic<int> previousFormat { -1 };
++        const int trackedFormat = static_cast<int>(state.currentSwapchainDesc.BufferDesc.Format);
++        const bool changedFormat = previousFormat.exchange(trackedFormat, std::memory_order_relaxed) != trackedFormat;
++        if ((changedFormat || willDispatchFrame <= 4 || willDispatchFrame % 121 == 0) &&
++            spdlog::default_logger()->should_log(spdlog::level::debug))
++        {
++            DXGI_SWAP_CHAIN_DESC actual {};
++            if (_swapChain && SUCCEEDED(_swapChain->GetDesc(&actual)))
++                LOG_DEBUG("FSR display frame={} actual={}x{} format={} tracked={}x{} format={} FGhdr={} invertedDepth={}",
++                    willDispatchFrame, actual.BufferDesc.Width, actual.BufferDesc.Height, static_cast<int>(actual.BufferDesc.Format),
++                    state.currentSwapchainDesc.BufferDesc.Width, state.currentSwapchainDesc.BufferDesc.Height,
++                    static_cast<int>(state.currentSwapchainDesc.BufferDesc.Format), state.hdrOutputActive, IsInvertedDepth());
++        }
++
+         const bool captureFrame = !fgConfig.allowAsyncWorkloads && state.activeFgInput == FGInput::Upscaler &&
+             state.setInputApiName.value_or(state.currentInputApiName) == ApiUpscalerInput::FFX_DX12 &&
+             DiagnosticCapture.WantsFrame() &&
+             DiagnosticCapture.Record(_device, _gameCommandQueue, _fgCommandList[fIndex], _swapChain, dfgPrepare,
+                 diagnosticMotionState, diagnosticDepthState,
+                 static_cast<ID3D12Resource*>(fgConfig.HUDLessColor.resource), diagnosticHudlessState);
++        const auto size = dfgPrepare.renderSize;
++        const auto& vectors = dfgPrepare.motionVectors.description;
++        const auto& depthInfo = dfgPrepare.depth.description;
++        if (!fgConfig.allowAsyncWorkloads && !_reset[fIndex] && IsInvertedDepth() &&
++            state.setInputApiName.value_or(state.currentInputApiName) == ApiUpscalerInput::FFX_DX12 &&
++            size.width && size.height && vectors.width == size.width && vectors.height == size.height &&
++            depthInfo.width == size.width && depthInfo.height == size.height)
++        {
++            auto* motion = static_cast<ID3D12Resource*>(dfgPrepare.motionVectors.resource);
++            auto* depth = static_cast<ID3D12Resource*>(dfgPrepare.depth.resource);
++            const int previous = (fIndex + BUFFER_COUNT - 1) % BUFFER_COUNT;
++            auto history = GetResource(FG_ResourceType::Depth, previous);
++            // The previous copy stays in the same DX12 queue. Reject old slots
++            // after a reset, resize, skipped frame or change of depth format.
++            if (motion && depth && history && history->copy && history->copy != depth &&
++                _disocclusionFrameIds[previous] != 0 && _disocclusionFrameIds[previous] + 1 == willDispatchFrame &&
++                history->copy->GetDesc().Width == size.width && history->copy->GetDesc().Height == size.height &&
++                history->copy->GetDesc().Format == depth->GetDesc().Format &&
++                !(history->copy->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
++                motion->GetDesc().Format == DXGI_FORMAT_R16G16_FLOAT &&
++                !(depth->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
++                !(motion->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
++            {
++                if (!_visibilityMotion)
++                    _visibilityMotion = std::make_unique<CM_Dx12>("FSR visibility", _device, FsrVisibilityMotion);
++                CMConstants constants {};
++                constants.Width = size.width;
++                constants.Height = size.height;
++                constants.DepthScaleX = dfgPrepare.motionVectorScale.x;
++                constants.DepthScaleY = dfgPrepare.motionVectorScale.y;
++                auto* visible = _visibilityMotion->Dispatch(_fgCommandList[fIndex], fIndex, motion,
++                    diagnosticMotionState, depth, diagnosticDepthState, constants, history->copy, history->state);
++                if (visible)
++                {
++                    dfgPrepare.motionVectors = ffxApiGetResourceDX12(visible, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
++                    LOG_DEBUG("FSR visibility motion prepared frame={}", willDispatchFrame);
++                }
++            }
++        }
+         retCode = FfxApiProxy::D3D12_Dispatch(&_fgContext, &dfgPrepare.header);
+         LOG_DEBUG("D3D12_Dispatch result: {0}, frame: {1}, fIndex: {2}, commandList: {3:X}", retCode, willDispatchFrame,
+                   fIndex, (size_t) dfgPrepare.commandList);
+@@ -1118,7 +1166,7 @@
+     // Sample periodically so the reason survives a diagnostics export without flooding the log.
+     const auto reportSkip = [&params](const char* reason)
+     {
+-        if (params.frameID % 120 == 0)
++        if (params.frameID % 121 == 0)
+             LOG_DEBUG("FSR disocclusion repair bypass frame={}: {}", params.frameID, reason);
+     };
+     const auto* config = Config::Instance();
+@@ -1126,12 +1174,28 @@
+         return reportSkip("no ordinary interpolated frame");
+     if (config->FGAsync.value_or_default() || config->FGDebugView.value_or_default())
+         return reportSkip("async compute or FSR debug view active");
+-    // BeamNG's native FP16 path can leave the FSR callback at its default SRGB tag.
+-    // The repair reads and writes matching FP16 surfaces without changing the transfer function.
++    // Bound generated samples in the same encoding as both real frames.
++    // Keep the first presentation and first HDR sample in periodic reports:
++    // the diagnostics export can rotate past the initial swapchain events.
++    static std::atomic<int> first { -1 }, firstHdr { -1 }, previous { -1 };
++    const int transfer = static_cast<int>(params.backbufferTransferFunction);
++    const bool bridgeActive = BeamNGHdrBridge::IsActive();
++    int unset = -1;
++    first.compare_exchange_strong(unset, transfer);
++    unset = -1;
++    if (bridgeActive) firstHdr.compare_exchange_strong(unset, transfer);
++    const int sample = transfer * 2 + int(bridgeActive);
++    if (previous.exchange(sample) != sample || params.frameID <= 4 || params.frameID % 121 == 0)
++        LOG_DEBUG("FSR presentation frame={} transfer={} bridge={} first={} firstBridgeTransfer={} (PQ={}, SDR={}, scRGB={})",
++                  params.frameID, transfer, bridgeActive, first.load(), firstHdr.load(),
++                  static_cast<int>(FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ),
++                  static_cast<int>(FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB), static_cast<int>(FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB));
++
+     if (params.backbufferTransferFunction != FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB &&
++        params.backbufferTransferFunction != FFX_API_BACKBUFFER_TRANSFER_FUNCTION_PQ &&
+         params.backbufferTransferFunction != FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB)
+     {
+-        if (params.frameID % 120 == 0)
++        if (params.frameID % 121 == 0)
+             LOG_DEBUG("FSR disocclusion repair bypass frame={}: unsupported transfer={}",
+                       params.frameID, static_cast<int>(params.backbufferTransferFunction));
+         return;
+@@ -1160,10 +1224,13 @@
+             return {};
+         return { texture->copy, texture->state };
+     };
+-    const FsrDisocclusion::Texture color = _disocclusionUsesHudless[index]
+-        ? snapshot(FG_ResourceType::HudlessColor, index)
+-        : FsrDisocclusion::Texture { static_cast<ID3D12Resource*>(params.presentColor.resource),
+-            GetD3D12State(static_cast<FfxApiResourceState>(params.presentColor.state)) };
++    // AMD has already composited the interface on the generated image.
++    // Compare against the matching presented endpoints, including the HUD.
++    // A HUD snapshot provided UntilPresent does not own a separate copy.
++    const FsrDisocclusion::Texture color {
++        static_cast<ID3D12Resource*>(params.presentColor.resource),
++        GetD3D12State(static_cast<FfxApiResourceState>(params.presentColor.state))
++    };
+     const std::array<FsrDisocclusion::Texture, 4> inputs {{
+         color,
+         snapshot(FG_ResourceType::Velocity, index),
+@@ -1181,8 +1248,8 @@
+         depthDesc.Width != renderWidth || depthDesc.Height != renderHeight ||
+         _disocclusionRenderSize[previousIndex].width != renderWidth ||
+         _disocclusionRenderSize[previousIndex].height != renderHeight ||
+-        _mvScaleX[index] != static_cast<float>(renderWidth) ||
+-        _mvScaleY[index] != static_cast<float>(renderHeight))
++        !std::isfinite(_mvScaleX[index]) || !std::isfinite(_mvScaleY[index]) ||
++        _mvScaleX[index] == 0.0f || _mvScaleY[index] == 0.0f)
+         return reportSkip("render dimensions or motion scales differ from the captured path");
+ 
+     if (!_disocclusion)
+@@ -1192,10 +1259,17 @@
+             LOG_WARN("FSR disocclusion repair unavailable: shader initialization failed");
+     }
+ 
++    auto interfaceMask = IsResourceReady(FG_ResourceType::UIColor, index)
++        ? snapshot(FG_ResourceType::UIColor, index) : FsrDisocclusion::Texture {};
++    if (params.frameID % 121 == 0)
++        LOG_DEBUG("FSR scene inputs frame={} hudless={} uiMask={} slot={}", params.frameID,
++                  _disocclusionUsesHudless[index], interfaceMask.resource != nullptr, index);
+     const auto skipped = _disocclusion->Dispatch(static_cast<ID3D12GraphicsCommandList*>(params.commandList), inputs,
+             static_cast<ID3D12Resource*>(params.outputs[0].resource), width, height, renderWidth, renderHeight,
+-            static_cast<float>(width), static_cast<float>(height), params.frameID, _disocclusionUsesHudless[index],
+-            static_cast<int>(params.backbufferTransferFunction), _gameCommandQueue);
++            _mvScaleX[index] * (static_cast<float>(width) / renderWidth),
++            _mvScaleY[index] * (static_cast<float>(height) / renderHeight),
++            params.frameID, _disocclusionUsesHudless[index],
++            static_cast<int>(params.backbufferTransferFunction), _gameCommandQueue, interfaceMask);
+     if (skipped)
+         reportSkip(skipped);
+     else
+diff --git a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.h b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.h
+--- a/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.h
++++ b/FrameGenNGEngine/framegen/ffx/FSRFG_Dx12.h
+@@ -8,6 +8,7 @@
+ #include <shaders/reproject/Reproject_Dx12.h>
+ 
+ #include <ffx_framegeneration.h>
++#include <shaders/camera_motion/CM_Dx12.h>
+ 
+ namespace FsrDisocclusion { class Pass; }
+ 
+@@ -32,6 +33,7 @@
+     std::unique_ptr<HudCopy_Dx12> _hudCopy;
+     std::unique_ptr<HCC_Dx12> _hudlessCompareCompute;
+     std::unique_ptr<FsrDisocclusion::Pass> _disocclusion;
++    std::unique_ptr<CM_Dx12> _visibilityMotion;
+     UINT64 _disocclusionFrameIds[BUFFER_COUNT] {};
+     bool _disocclusionUsesHudless[BUFFER_COUNT] {};
+     FfxApiDimensions2D _disocclusionRenderSize[BUFFER_COUNT] {};
+diff --git a/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.cpp b/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.cpp
+--- a/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.cpp
++++ b/FrameGenNGEngine/framegen/ffx/FSRFG_Vk.cpp
+@@ -2,6 +2,7 @@
+ #include "FSRFG_Vk.h"
+ 
+ #include <State.h>
++#include <misc/BeamNGVkHdr.h>
+ #include <hooks/Vulkan_Hooks.h>
+ #include <fsr4/FSR4DriverProviderVk.h>
+ 
+@@ -310,6 +311,11 @@
+ 
+     _surface = pCreateInfo->surface;
+     _swapchainFormat = pCreateInfo->imageFormat;
++    _beamNgScRgb = State::Instance().activeFgInput == FGInput::Upscaler &&
++                    _swapchainFormat == VK_FORMAT_R16G16B16A16_SFLOAT &&
++                    pCreateInfo->imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
++    LOG_INFO("BeamNG VK25 scRGB={} scene={}", _beamNgScRgb,
++             _beamNgScRgb ? "presented" : "default");
+     _swapchainExtent = pCreateInfo->imageExtent;
+     *pSwapchain = _swapchain;
+ 
+@@ -388,6 +394,7 @@
+     _presentViews.clear();
+     _swapchain = VK_NULL_HANDLE;
+     _surface = VK_NULL_HANDLE;
++    _beamNgScRgb = false;
+     _functions = {};
+ }
+ 
+@@ -465,7 +472,7 @@
+ 
+     auto flags = _constants.flags;
+ 
+-    if (flags & FG_Flags::Hdr)
++    if (_beamNgScRgb || (flags & FG_Flags::Hdr))
+         createFg.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
+ 
+     if (flags & FG_Flags::InvertedDepth)
+@@ -826,7 +833,7 @@
+ 
+     _hudlessInCopy[fIndex] = false;
+ 
+-    if (auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex); hudless && fitsSwapchain)
++    if (auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex); hudless && fitsSwapchain && !_beamNgScRgb)
+     {
+         // FFX only accepts a few formats close to the swapchain's, converting avoids that.
+         // The HUD shaders change and read our copy.
+@@ -971,7 +978,20 @@
+         params->numGeneratedFrames = 0;
+     }
+ 
+-    DispatchHudShaders(params);
++    if (_beamNgScRgb)
++    {
++        // With no vkSetHdrMetadataEXT call, SDK versions can pass a zero
++        // luminance interval into the scRGB optical-flow normalization.
++        const auto inputTransfer = params->backbufferTransferFunction;
++        params->backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SCRGB;
++        const bool fallback = BeamNGVkHdr::EnsureLuminance(params->minMaxLuminance[0], params->minMaxLuminance[1]);
++        if (params->reset || params->frameID % 120 == 0)
++            LOG_DEBUG("BeamNG VK25 frame={} transfer={} -> {} luminance={}..{} fallback={} generated={}",
++                      params->frameID, (int) inputTransfer, (int) params->backbufferTransferFunction,
++                      params->minMaxLuminance[0], params->minMaxLuminance[1], fallback, params->numGeneratedFrames);
++    }
++    else
++        DispatchHudShaders(params);
+ 
+     return _ffx->Dispatch(&_fgContext, &params->header);
+ }
+diff --git a/FrameGenNGEngine/framegen/ffx/FsrPrepareV2.h b/FrameGenNGEngine/framegen/ffx/FsrPrepareV2.h
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/framegen/ffx/FsrPrepareV2.h
+@@ -0,0 +1,34 @@
++#pragma once
++#include <ffx_framegeneration.h>
++
++#ifndef FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2
++#define FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2 0x2000C
++struct ffxDispatchDescFrameGenerationPrepareV2
++{
++    ffxDispatchDescHeader header;
++    uint64_t frameID; ///< Identifier used to select internal resources when async support is enabled. Must increment by
++                      ///< exactly one (1) for each frame. Any non-exactly-one difference will reset the frame
++                      ///< generation logic.
++    uint32_t flags;   ///< Zero or combination of values from FfxApiDispatchFrameGenerationFlags.
++    void* commandList;                            ///< A command list to record frame generation commands into.
++    struct FfxApiDimensions2D renderSize;         ///< The dimensions used to render game content, dilatedDepth,
++                                                  ///< dilatedMotionVectors are expected to be of ths size.
++    struct FfxApiFloatCoords2D jitterOffset;      ///< The subpixel jitter offset applied to the camera.
++    struct FfxApiFloatCoords2D motionVectorScale; ///< The scale factor to apply to motion vectors.
++
++    float frameTimeDelta; ///< Time elapsed in milliseconds since the last frame.
++    bool reset; ///< A boolean value which when set to true, indicates FrameGeneration will be called in reset mode
++    float cameraNear; ///< The distance to the near plane of the camera.
++    float cameraFar;  ///< The distance to the far plane of the camera. This is used only used in case of non infinite
++                      ///< depth.
++    float cameraFovAngleVertical;  ///< The camera angle field of view in the vertical direction (expressed in radians).
++    float viewSpaceToMetersFactor; ///< The scale factor to convert view space units to meters
++    struct FfxApiResource depth;   ///< The depth buffer data
++    struct FfxApiResource motionVectors; ///< The motion vector data
++
++    float cameraPosition[3]; ///< The camera position in world space
++    float cameraUp[3];       ///< The camera up normalized vector in world space
++    float cameraRight[3];    ///< The camera right normalized vector in world space
++    float cameraForward[3];  ///< The camera forward normalized vector in world space
++};
++#endif
+diff --git a/FrameGenNGEngine/framegen/ffx/FsrVisibilityMotion.h b/FrameGenNGEngine/framegen/ffx/FsrVisibilityMotion.h
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/framegen/ffx/FsrVisibilityMotion.h
+@@ -0,0 +1,69 @@
++#pragma once
++
++inline constexpr char FsrVisibilityMotion[] = R"hlsl(
++cbuffer Params : register(b0)
++{
++    float4x4 unusedReprojection;
++    uint2 size;
++    uint2 origin;
++    float2 motionScale;
++};
++Texture2D<float2> Velocity : register(t0);
++Texture2D<float> Depth : register(t1);
++Texture2D<float> PreviousDepth : register(t2);
++RWTexture2D<float2> Output : register(u0);
++
++// BeamNG supplies current-to-previous vectors and reversed depth. For a
++// newly revealed patch of road, the previous sample may be on the car.
++// Bound only these trajectories to their last visible background sample.
++[numthreads(16, 16, 1)]
++void CSMain(uint3 id : SV_DispatchThreadID)
++{
++    if (any(id.xy >= size))
++        return;
++    int2 p = id.xy;
++    float2 native = Velocity[p];
++    float2 delta = native * motionScale;
++    float speed2 = dot(delta, delta);
++    Output[p] = native;
++    if (speed2 < 16 || !all(isfinite(delta)))
++        return;
++    float z = Depth[p];
++    if (z <= 0)
++        return;
++    // On flat ground reversed depth is affine in screen coordinates.
++    // Estimate its gradient on the visible side of the motion boundary.
++    float stride = min(0.25, 4.0 * rsqrt(speed2));
++    int2 behind = round(p - delta * stride);
++    if (any(behind < 0) || any(behind >= int2(size)))
++        return;
++    float2 prior = Velocity[behind] * motionScale;
++    if (length(prior - delta) > 0.2 * sqrt(speed2))
++        return;
++    float slope = (z - Depth[behind]) / stride;
++    // A long road trajectory can merely pass through a silhouette. Only
++    // shorten it if its endpoint was actually hidden in the previous frame.
++    int2 endPixel = round(p + delta);
++    if (any(endPixel < 0) || any(endPixel >= int2(size)))
++        return;
++    float projectedDepth = z + slope;
++    if (projectedDepth <= 0 || PreviousDepth[endPixel] <= max(z, projectedDepth) * 1.015)
++        return;
++    [loop] for (int i = 1; i <= 8; ++i)
++    {
++        float t = i / 8.0;
++        int2 q = round(p + delta * t);
++        if (any(q < 0) || any(q >= int2(size)))
++            break;
++        float2 candidate = Velocity[q] * motionScale;
++        float expected = z + slope * t;
++        if (expected > 0 && Depth[q] > expected * 1.015 &&
++            PreviousDepth[q] > expected * 1.015 &&
++            dot(candidate, candidate) < 0.09 * speed2)
++        {
++            Output[p] = native * (t - 0.125);
++            return;
++        }
++    }
++}
++)hlsl";
+diff --git a/FrameGenNGEngine/framegen/IFGFeature.cpp b/FrameGenNGEngine/framegen/IFGFeature.cpp
+--- a/FrameGenNGEngine/framegen/IFGFeature.cpp
++++ b/FrameGenNGEngine/framegen/IFGFeature.cpp
+@@ -50,6 +50,13 @@
+     LOG_DEBUG("_frameCount: {}, fIndex: {}", _frameCount, fIndex);
+ 
+     _resourceReady[fIndex].clear();
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG && State::Instance().activeFgInput == FGInput::Upscaler)
++    {
++        std::fill_n(_cameraPosition[fIndex], 3, 0.0f);
++        std::fill_n(_cameraUp[fIndex], 3, 0.0f);
++        std::fill_n(_cameraRight[fIndex], 3, 0.0f);
++        std::fill_n(_cameraForward[fIndex], 3, 0.0f);
++    }
+     _waitingExecute[fIndex] = false;
+ 
+     _noUi[fIndex] = true;
+diff --git a/FrameGenNGEngine/framegen/IFGFeature_Vk.h b/FrameGenNGEngine/framegen/IFGFeature_Vk.h
+--- a/FrameGenNGEngine/framegen/IFGFeature_Vk.h
++++ b/FrameGenNGEngine/framegen/IFGFeature_Vk.h
+@@ -75,6 +75,7 @@
+     // The swapchain handle the game got from the output
+     VkSwapchainKHR _swapchain = VK_NULL_HANDLE;
+     VkFormat _swapchainFormat = VK_FORMAT_UNDEFINED;
++    bool _beamNgScRgb = false;
+     VkExtent2D _swapchainExtent {};
+ 
+     UINT64 _fgFramePresentId = 0;
+@@ -117,6 +118,7 @@
+     virtual void OnDeviceCreated(VkDevice device);
+ 
+     bool HasSwapchain() const { return _swapchain != VK_NULL_HANDLE; }
++    bool UsesBeamNgScRgb() const { return _beamNgScRgb; }
+     VkFormat SwapchainFormat() const { return _swapchainFormat; }
+     VkExtent2D SwapchainExtent() const { return _swapchainExtent; }
+     bool OwnsSwapchain(VkSwapchainKHR swapchain) const
+diff --git a/FrameGenNGEngine/hooks/D3D12_Hooks.cpp b/FrameGenNGEngine/hooks/D3D12_Hooks.cpp
+--- a/FrameGenNGEngine/hooks/D3D12_Hooks.cpp
++++ b/FrameGenNGEngine/hooks/D3D12_Hooks.cpp
+@@ -2382,6 +2382,17 @@
+     if (module == nullptr || o_D3D12GetInterface != nullptr)
+         return;
+ 
++    // The runtime can arrive between DXGI initialization and Agility.
++    // Use only a runtime Windows has already loaded.
++    if (!D3d12Proxy::Module() && State::Instance().activeFgOutput == FGOutput::FSRFG &&
++        State::Instance().activeFgInput == FGInput::Upscaler && Config::Instance()->FGHUDFix.value_or_default())
++    {
++        if (auto runtime = KernelBaseProxy::GetModuleHandleW_()(L"d3d12.dll"))
++        {
++            D3d12Proxy::Init(runtime);
++            D3D12Hooks::Hook();
++        }
++    }
+     LOG_DEBUG("Hooking D3D12GetInterface from D3D12 Agility SDK");
+ 
+     o_D3D12GetInterface = (PFN_D3D12GetInterface) KernelBaseProxy::GetProcAddress_()(module, "D3D12GetInterface");
+diff --git a/FrameGenNGEngine/hooks/Dxgi_Hooks.cpp b/FrameGenNGEngine/hooks/Dxgi_Hooks.cpp
+--- a/FrameGenNGEngine/hooks/Dxgi_Hooks.cpp
++++ b/FrameGenNGEngine/hooks/Dxgi_Hooks.cpp
+@@ -284,10 +284,16 @@
+     // The DX12 shader encodes scRGB as HDR10 even when no FG provider is selected.
+     auto* config = Config::Instance();
+     const bool hdrOnly = config->FGInput.value_or_default() == FGInput::NoFG && BeamNGHdrBridge::IsEnabled();
+-    if (hdrOnly)
++    // FSR used the HDR-only path before it acquired a frame-generation provider.
++    // Keep ownership at the outer factory. FidelityFX creates its internal chain
++    // through the same factory under ScopedSkipFGSCCreation.
++    const bool fsrBridge = config->FGInput.value_or_default() == FGInput::Upscaler &&
++                           config->FGOutput.value_or_default() == FGOutput::FSRFG &&
++                           BeamNGHdrBridge::IsEnabled();
++    if (hdrOnly || fsrBridge)
+     {
+         config->DxgiFactoryWrapping.set_volatile_value(true);
+-        LOG_INFO("BeamNG DXGI HDR bridge enabled without Frame Generation");
++        LOG_INFO("BeamNG HDR23 DXGI factory enabled for {}", fsrBridge ? "FSR FG" : "native output");
+     }
+     if (!hdrOnly && !Config::Instance()->OverlayMenu.value_or_default() &&
+         (Config::Instance()->FGInput.value_or_default() == FGInput::NoFG ||
+diff --git a/FrameGenNGEngine/hooks/FG_Hooks.cpp b/FrameGenNGEngine/hooks/FG_Hooks.cpp
+--- a/FrameGenNGEngine/hooks/FG_Hooks.cpp
++++ b/FrameGenNGEngine/hooks/FG_Hooks.cpp
+@@ -1,6 +1,7 @@
+ #include "pch.h"
+ #include "FG_Hooks.h"
+ #include <misc/BeamNGHdrBridge.h>
++#include <misc/BeamNGVkHdr.h>
+ #include <Config.h>
+ 
+ #include <framegen/ffx/FSRFG_Dx12.h>
+@@ -57,6 +58,8 @@
+ std::once_flag beamNGShutdownWatcherOnce;
+ std::mutex beamNGShutdownTraceMutex;
+ std::string beamNGStartupUpscaler;
++constexpr unsigned pqSyncAttempts = 3;
++std::atomic_uint syncProviderPq { pqSyncAttempts };
+ struct BeamNGFrameGenerationSettings
+ {
+     bool enabled = false;
+@@ -95,7 +98,7 @@
+     BeamNGHdrFormatTransition transition {};
+     transition.previousMode = BeamNGHdrBridge::IsActive();
+     transition.requestedMode = transition.previousMode;
+-    transition.managesState = !internalResize && IsGameFacingFgSwapChain(swapChain);
++    transition.managesState = BeamNGHdrBridge::IsEnabled() && !internalResize && IsGameFacingFgSwapChain(swapChain);
+ 
+     if (transition.managesState)
+     {
+@@ -161,6 +164,86 @@
+     return path;
+ }
+ 
++// BeamNG 0.41 reuses the compiled UI and combine passes after the included
++// encoder changes. Invalidate only the two DX12 databases, before committing
++// the new mode. A locked cache keeps both the old shader and the old mode.
++bool InvalidateBeamNgDx12Cache(const std::filesystem::path& userRoot)
++{
++    if (!userRoot.is_absolute())
++        return false;
++    const auto cache = userRoot / L"temp" / L"shaders";
++    for (const auto& dir : { userRoot, userRoot / L"temp", cache })
++    {
++        const auto attr = GetFileAttributesW(dir.c_str());
++        if (attr == INVALID_FILE_ATTRIBUTES)
++        {
++            const DWORD err = GetLastError();
++            return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
++        }
++        if (!(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT))
++            return false;
++    }
++
++    for (const auto* name : { L"shaders.d3d12.db", L"pipelinecache.d3d12.db" })
++    {
++        const auto path = cache / name;
++        const auto attr = GetFileAttributesW(path.c_str());
++        if (attr == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND)
++            continue;
++        if ((attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
++            !DeleteFileW(path.c_str()))
++            return false;
++    }
++    return true;
++}
++
++// The shader and DXGI must pick the same transfer function before shader compilation.
++// Only the managed override may change, and only when changing provider between runs.
++bool SelectNativeBeamNgEncoder(const std::filesystem::path& userRoot, bool native)
++{
++    const auto shader = userRoot / "shaders/common/postFx/hdr/hdrEncode.h.hlsl";
++    constexpr std::string_view pqLine = "#if defined(BNG_VULKAN) || defined(__spirv__)";
++    constexpr std::string_view nativeLine = "#if 1 // FrameGenNG native scRGB";
++    const auto attributes = GetFileAttributesW(shader.c_str());
++    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
++        return true;
++
++    std::ifstream input(shader, std::ios::binary | std::ios::ate);
++    if (!input || input.tellg() <= 0 || input.tellg() > 65536)
++        return false;
++    std::string source(static_cast<size_t>(input.tellg()), '\0');
++    input.seekg(0);
++    if (!input.read(source.data(), source.size()))
++        return false;
++    input.close();
++    if (source.find("bool FrameGenNGIsHdr10Output(") == std::string::npos)
++        return true;
++    const auto pq = source.find(pqLine);
++    const auto sc = source.find(nativeLine);
++    const bool wasNative = sc != std::string::npos;
++    if (wasNative == (pq != std::string::npos) || wasNative == native)
++        return wasNative;
++
++    source.replace(wasNative ? sc : pq, wasNative ? nativeLine.size() : pqLine.size(),
++                   native ? nativeLine : pqLine);
++    auto temp = shader;
++    temp += L".fg-" + std::to_wstring(GetCurrentProcessId()) + L".tmp";
++    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (file == INVALID_HANDLE_VALUE)
++        return wasNative;
++    DWORD size = 0;
++    const bool written = WriteFile(file, source.data(), static_cast<DWORD>(source.size()), &size, nullptr) &&
++                         size == source.size();
++    CloseHandle(file);
++    if (!written || !InvalidateBeamNgDx12Cache(userRoot) ||
++        !MoveFileExW(temp.c_str(), shader.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
++    {
++        DeleteFileW(temp.c_str());
++        return wasNative;
++    }
++    return native;
++}
++
+ std::filesystem::path BeamNGTempPath()
+ {
+     const auto settingsPath = BeamNGSettingsPath();
+@@ -190,6 +273,14 @@
+     const auto settingsJson = nlohmann::json::parse(settingsFile, nullptr, false);
+     if (settingsJson.is_discarded() || !settingsJson.is_object())
+         return std::nullopt;
++
++    const auto peak = settingsJson.find("GraphicHDRPeakWhiteNits");
++    if (peak != settingsJson.end() && peak->is_number())
++    {
++        const float nits = peak->get<float>();
++        if (BeamNGVkHdr::ValidPeak(nits))
++            BeamNGVkHdr::peakNits.store(nits, std::memory_order_relaxed);
++    }
+ 
+     const auto enabledIt = settingsJson.find(BeamNGFGEnabledKey);
+     const auto multiplierIt = settingsJson.find(BeamNGFGMultiplierKey);
+@@ -241,6 +332,9 @@
+     if (upscaler == "dlss")
+         return { FGInput::Upscaler, FGOutput::DLSSG, 4 };
+ 
++    if (upscaler == "fsr3" || upscaler == "fsr4")
++        return { FGInput::Upscaler, FGOutput::FSRFG, 2 };
++
+     if (upscaler == "xess")
+         return { FGInput::Upscaler, FGOutput::XeFG, 2 };
+ 
+@@ -275,13 +369,25 @@
+         trace << GetTickCount64() << '|' << message << '\n';
+ }
+ 
++// Vulkan may poll during bootstrap, before Lua has cleared the previous run's file.
++bool IsCurrentBeamNGShutdownSignal(const std::filesystem::path& path)
++{
++    WIN32_FILE_ATTRIBUTE_DATA data {};
++    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) ||
++        (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
++        return false;
++
++    FILETIME created {}, exited {}, kernel {}, user {};
++    return GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) &&
++           CompareFileTime(&data.ftLastWriteTime, &created) >= 0;
++}
++
+ bool ObserveBeamNGShutdownSignal()
+ {
+     if (beamNGShutdownRequested.load(std::memory_order_acquire))
+         return true;
+ 
+-    std::error_code existsError;
+-    if (!std::filesystem::exists(BeamNGShutdownSignalPath(), existsError))
++    if (!IsCurrentBeamNGShutdownSignal(BeamNGShutdownSignalPath()))
+         return false;
+ 
+     if (!beamNGShutdownRequested.exchange(true, std::memory_order_acq_rel))
+@@ -297,9 +403,7 @@
+         if (settingsPath.empty())
+             return;
+ 
+-        std::error_code removeError;
+-        std::filesystem::remove(BeamNGShutdownSignalPath(), removeError);
+-        TraceBeamNGShutdown("watcher-started", true);
++        TraceBeamNGShutdown("watcher-started", !beamNGShutdownRequested.load(std::memory_order_acquire));
+         std::thread([] {
+             // BeamNG's beamng.log is buffered and exposes its shutdown line too
+             // late. A GELua onPreExit extension creates this dedicated file while
+@@ -374,8 +478,36 @@
+     const auto profile = GetBeamNGFrameGenerationProfile(settings->upscaler);
+     auto* config = Config::Instance();
+ 
++    const bool wantNative = profile.output == FGOutput::FSRFG || profile.output == FGOutput::NoFG ||
++                            !BeamNGHdrBridge::IsEnabled();
++    const auto userRoot = BeamNGSettingsPath().parent_path().parent_path();
++    const bool nativeEncoder = SelectNativeBeamNgEncoder(userRoot, wantNative);
++    if (nativeEncoder)
++        config->ForceHDR.set_volatile_value(false);
++    if (wantNative != nativeEncoder)
++        LOG_WARN("BeamNG HDR24 encoder unavailable, retaining its existing output mode");
++    LOG_INFO("BeamNG HDR24 output={} provider={}", nativeEncoder ? "native" : "HDR10",
++             magic_enum::enum_name(profile.output));
++
+     config->FGInput.set_volatile_value(profile.input);
+     config->FGOutput.set_volatile_value(profile.output);
++    if (profile.output == FGOutput::FSRFG)
++    {
++        // Only the native FFX path needs a pre-UI copy. Never persist these overrides.
++        config->FGDisableHUDFix.set_volatile_value(false);
++        config->FGHUDFix.set_volatile_value(true);
++        config->FGHudfixDisableSRV.set_volatile_value(false);
++        config->FGHudfixDisableSGR.set_volatile_value(false);
++        config->FGHudfixDisableUAV.set_volatile_value(true);
++        config->FGHudfixDisableDispatch.set_volatile_value(true);
++        config->FGHudfixDisableDI.set_volatile_value(false);
++        // Browser SRVs may be copied before upscale, then rebound without a new copy.
++        config->FGAlwaysTrackHeaps.set_volatile_value(true);
++        config->FGHudfixDisableDII.set_volatile_value(false);
++        config->FGHudfixDisableOM.set_volatile_value(false);
++        config->FGHudfixPersistentBindings.set_volatile_value(true);
++        config->FGHUDLimit.set_volatile_value(1);
++    }
+     config->FGNvngxReplacement.set_volatile_value(FGNvngxReplacement::None);
+     config->FGEnabled.set_volatile_value(settings->enabled && profile.IsSupported());
+     const int multiplier = ApplyBeamNGInterpolationCount(config, profile.output, settings->multiplier);
+@@ -1260,6 +1392,7 @@
+     {
+         if (hdrTransition.managesState && o_FGSCSetColorSpace1 != nullptr)
+         {
++            syncProviderPq.store(hdrTransition.requestedMode ? pqSyncAttempts : 0, std::memory_order_release);
+             const auto targetColorSpace = hdrTransition.requestedMode
+                                               ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                               : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+@@ -1529,6 +1662,7 @@
+     {
+         if (hdrTransition.managesState && o_FGSCSetColorSpace1 != nullptr)
+         {
++            syncProviderPq.store(hdrTransition.requestedMode ? pqSyncAttempts : 0, std::memory_order_release);
+             const auto targetColorSpace = hdrTransition.requestedMode
+                                               ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                                               : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+@@ -1575,6 +1709,12 @@
+ 
+ HRESULT FGHooks::hkSetColorSpace1(IDXGISwapChain3* This, DXGI_COLOR_SPACE_TYPE ColorSpace)
+ {
++    if (!BeamNGHdrBridge::IsEnabled())
++    {
++        const auto hr = o_FGSCSetColorSpace1(This, ColorSpace);
++        LOG_DEBUG("BeamNG HDR24 native DXGI color={} hr={:X}", (UINT) ColorSpace, (UINT) hr);
++        return hr;
++    }
+     const bool managesState = IsGameFacingFgSwapChain(This);
+     const bool previousMode = BeamNGHdrBridge::IsActive();
+     const bool requestedMode = managesState
+@@ -1586,7 +1726,11 @@
+ 
+     const HRESULT result = o_FGSCSetColorSpace1(This, ColorSpace);
+     if (managesState && SUCCEEDED(result))
++    {
++        if (previousMode != requestedMode)
++            syncProviderPq.store(requestedMode ? pqSyncAttempts : 0, std::memory_order_release);
+         BeamNGHdrBridge::Publish(requestedMode);
++    }
+ 
+     return result;
+ }
+@@ -1860,6 +2004,40 @@
+     }
+ 
+     HRESULT result;
++    // Resize happens before the provider rebuilds its presentation targets.
++    // Commit PQ at the first real frame and when interpolation starts/stops.
++    if (willPresent && IsGameFacingFgSwapChain(This) && BeamNGHdrBridge::UsesPqProvider())
++    {
++        static std::atomic_bool interpolating { false };
++        const bool running = fg && fg->IsActive() && !fg->IsPaused();
++        const bool changed = interpolating.exchange(running) != running;
++        if (changed)
++            syncProviderPq.store(pqSyncAttempts);
++        auto attempts = syncProviderPq.load();
++        if (attempts && BeamNGHdrBridge::IsActive() && o_FGSCSetColorSpace1 &&
++            syncProviderPq.compare_exchange_strong(attempts, attempts - 1))
++        {
++            DXGI_SWAP_CHAIN_DESC desc {};
++            if (SUCCEEDED(This->GetDesc(&desc)) && BeamNGHdrBridge::IsPqTarget(desc, _hwnd) &&
++                BeamNGHdrBridge::IsWindowsHdrActive(This))
++            {
++                const auto hr = o_FGSCSetColorSpace1(static_cast<IDXGISwapChain3*>(This),
++                                                     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
++                if (SUCCEEDED(hr))
++                {
++                    auto remaining = attempts - 1;
++                    syncProviderPq.compare_exchange_strong(remaining, 0);
++                }
++                BeamNGHdrBridge::RequestPresentSync(_hwnd);
++                LOG_INFO("HDR27 provider before Present: RGB10 {}x{} running={} PQ hr={:X}",
++                         desc.BufferDesc.Width, desc.BufferDesc.Height, running, (UINT)hr);
++            }
++            else
++                LOG_WARN("HDR27 provider mismatch: format={} windowMatch={}", (UINT)desc.BufferDesc.Format,
++                         desc.OutputWindow == _hwnd);
++        }
++    }
++
+     const auto presentStart = Util::MillisecondsNow();
+     if (pPresentParameters == nullptr)
+         result = o_FGSCPresent(This, SyncInterval, Flags);
+diff --git a/FrameGenNGEngine/hooks/LibraryLoad_Hooks.cpp b/FrameGenNGEngine/hooks/LibraryLoad_Hooks.cpp
+--- a/FrameGenNGEngine/hooks/LibraryLoad_Hooks.cpp
++++ b/FrameGenNGEngine/hooks/LibraryLoad_Hooks.cpp
+@@ -305,6 +305,16 @@
+         auto module = NtdllProxy::LoadLibraryExW_Ldr(libName.c_str(), NULL, 0);
+ 
+         LOG_DEBUG("Overlay dll: {}, module: {:X}", wstring_to_string(libName), (size_t) module);
++
++        // Preserve the Steam module for controller support. Do not initialize
++        // DXGI from Steam's load callback while GPU enumeration may be running.
++        const auto overlayName = std::filesystem::path(normalizedPath).filename().wstring();
++        if (overlayName == L"gameoverlayrenderer64.dll" || overlayName == L"gameoverlayrenderer.dll" ||
++            overlayName == L"gameoverlayrenderer64" || overlayName == L"gameoverlayrenderer")
++        {
++            LOG_DEBUG("Startup20 Steam load tid={} loaded={} (no DXGI warmup)", GetCurrentThreadId(), module != nullptr);
++            return module;
++        }
+ 
+         if (module != nullptr)
+         {
+diff --git a/FrameGenNGEngine/hudfix/Hudfix_Dx12.cpp b/FrameGenNGEngine/hudfix/Hudfix_Dx12.cpp
+--- a/FrameGenNGEngine/hudfix/Hudfix_Dx12.cpp
++++ b/FrameGenNGEngine/hudfix/Hudfix_Dx12.cpp
+@@ -304,6 +304,27 @@
+         return false;
+     }
+ 
++    // Reject the raw upscaler output, auxiliary targets and other swapchains.
++    // Matching dimensions alone can select an image before HDR tone mapping.
++    auto& beam = State::Instance();
++    if (beam.activeFgOutput == FGOutput::FSRFG)
++    {
++        if ((resource->captureInfo != (CaptureInfo::OMSetRTV | CaptureInfo::DrawIndexedInstanced) &&
++             resource->captureInfo != (CaptureInfo::OMSetRTV | CaptureInfo::DrawInstanced)) ||
++            resource->state != D3D12_RESOURCE_STATE_RENDER_TARGET ||
++            resource->width != beam.currentSwapchainDesc.BufferDesc.Width ||
++            resource->height != beam.currentSwapchainDesc.BufferDesc.Height ||
++            beam.currentSwapchain == nullptr)
++            return false;
++
++        Microsoft::WRL::ComPtr<IDXGISwapChain3> chain;
++        Microsoft::WRL::ComPtr<ID3D12Resource> target;
++        if (FAILED(beam.currentSwapchain->QueryInterface(IID_PPV_ARGS(&chain))) ||
++            FAILED(chain->GetBuffer(chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&target))) ||
++            target.Get() != resource->buffer)
++            return false;
++    }
++
+     if (State::Instance().fgOnlyUseCapturedResources)
+     {
+         std::lock_guard<std::mutex> lock(_captureMutex);
+diff --git a/FrameGenNGEngine/hudfix/Hudfix_Vk.cpp b/FrameGenNGEngine/hudfix/Hudfix_Vk.cpp
+--- a/FrameGenNGEngine/hudfix/Hudfix_Vk.cpp
++++ b/FrameGenNGEngine/hudfix/Hudfix_Vk.cpp
+@@ -183,7 +183,9 @@
+         return false;
+ 
+     auto fg = State::Instance().currentVkFG;
+-    return fg != nullptr && fg->IsActive() && !fg->IsPaused();
++    // The pre-tonemap FSR output and final scRGB image are both FP16.
++    // Format and dimensions alone cannot identify a display-referred HUD-less scene.
++    return fg != nullptr && !fg->UsesBeamNgScRgb() && fg->IsActive() && !fg->IsPaused();
+ }
+ 
+ static bool IsSearching()
+diff --git a/FrameGenNGEngine/inputs/FG/FfxApi_Dx12_FG.cpp b/FrameGenNGEngine/inputs/FG/FfxApi_Dx12_FG.cpp
+--- a/FrameGenNGEngine/inputs/FG/FfxApi_Dx12_FG.cpp
++++ b/FrameGenNGEngine/inputs/FG/FfxApi_Dx12_FG.cpp
+@@ -34,35 +34,7 @@
+     struct FfxApiEffectMemoryUsage* gpuMemoryUsageFrameGenerationSwapchain;
+ };
+ 
+-#define FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2 0x2000C
+-struct ffxDispatchDescFrameGenerationPrepareV2
+-{
+-    ffxDispatchDescHeader header;
+-    uint64_t frameID; ///< Identifier used to select internal resources when async support is enabled. Must increment by
+-                      ///< exactly one (1) for each frame. Any non-exactly-one difference will reset the frame
+-                      ///< generation logic.
+-    uint32_t flags;   ///< Zero or combination of values from FfxApiDispatchFrameGenerationFlags.
+-    void* commandList;                            ///< A command list to record frame generation commands into.
+-    struct FfxApiDimensions2D renderSize;         ///< The dimensions used to render game content, dilatedDepth,
+-                                                  ///< dilatedMotionVectors are expected to be of ths size.
+-    struct FfxApiFloatCoords2D jitterOffset;      ///< The subpixel jitter offset applied to the camera.
+-    struct FfxApiFloatCoords2D motionVectorScale; ///< The scale factor to apply to motion vectors.
+-
+-    float frameTimeDelta; ///< Time elapsed in milliseconds since the last frame.
+-    bool reset; ///< A boolean value which when set to true, indicates FrameGeneration will be called in reset mode
+-    float cameraNear; ///< The distance to the near plane of the camera.
+-    float cameraFar;  ///< The distance to the far plane of the camera. This is used only used in case of non infinite
+-                      ///< depth.
+-    float cameraFovAngleVertical;  ///< The camera angle field of view in the vertical direction (expressed in radians).
+-    float viewSpaceToMetersFactor; ///< The scale factor to convert view space units to meters
+-    struct FfxApiResource depth;   ///< The depth buffer data
+-    struct FfxApiResource motionVectors; ///< The motion vector data
+-
+-    float cameraPosition[3]; ///< The camera position in world space
+-    float cameraUp[3];       ///< The camera up normalized vector in world space
+-    float cameraRight[3];    ///< The camera right normalized vector in world space
+-    float cameraForward[3];  ///< The camera forward normalized vector in world space
+-};
++#include <framegen/ffx/FsrPrepareV2.h>
+ 
+ static ID3D12Device* _device = nullptr;
+ static FG_Constants _fgConst {};
+diff --git a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp
+--- a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp
++++ b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp
+@@ -6,6 +6,8 @@
+ #include "shaders/depth_scale/DS_Dx12.h"
+ #include "MathUtils.h"
+ #include "ffx_upscale.h"
++
++void ReportFsrCommandPath(ID3D12GraphicsCommandList* list);
+ 
+ using namespace OptiMath;
+ static DS_Dx12* DepthScale = nullptr;
+@@ -65,6 +67,10 @@
+         return;
+ 
+     auto fgConstants = UpscalerInputs::GetFGConstants(feature);
++    const bool nativeFsr = nativeFsrDispatch && State::Instance().activeFgOutput == FGOutput::FSRFG &&
++                           nativeFsrDispatch->renderSize.width && nativeFsrDispatch->renderSize.height;
++    const auto renderWidth = nativeFsr ? nativeFsrDispatch->renderSize.width : feature->RenderWidth();
++    const auto renderHeight = nativeFsr ? nativeFsrDispatch->renderSize.height : feature->RenderHeight();
+     double frameTimeDelta = State::Instance().lastFGFrameTime;
+     UpscalerInputs::ApplyNativeFsrFrameMetadata(*InParameters, fgConstants, camera, frameTimeDelta);
+ 
+@@ -126,6 +132,9 @@
+             config->DepthResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+         if (nativeFsrDispatch != nullptr && State::Instance().activeFgOutput == FGOutput::FSRFG)
+         {
++            ResTrack_Dx12::TrackFsrGraphics(InCmdList);
++            if (fg->FrameCount() % 120 == 0)
++                ReportFsrCommandPath(InCmdList);
+             velocityState = ResolveNativeFsrInputState(nativeFsrDispatch->motionVectors.state, velocityState);
+             depthState = ResolveNativeFsrInputState(nativeFsrDispatch->depth.state, depthState);
+             LOG_DEBUG("Native FSR FG input states, frame {}: motion FFX {:#x} -> DX12 {:#x}, depth FFX {:#x} -> DX12 {:#x}",
+@@ -158,8 +167,8 @@
+ 
+             if (feature->LowResMV())
+             {
+-                setResource.width = feature->RenderWidth();
+-                setResource.height = feature->RenderHeight();
++                setResource.width = renderWidth;
++                setResource.height = renderHeight;
+             }
+             else
+             {
+@@ -213,8 +222,8 @@
+                 setResource.type = FG_ResourceType::Depth;
+                 setResource.cmdList = commandList;
+                 setResource.resource = paramDepth;
+-                setResource.width = feature->RenderWidth();
+-                setResource.height = feature->RenderHeight();
++                setResource.width = renderWidth;
++                setResource.height = renderHeight;
+                 setResource.state = depthState;
+                 setResource.validity = FG_ResourceValidity::ValidNow;
+ 
+diff --git a/FrameGenNGEngine/inputs/NVNGX_DLSS_Vk.cpp b/FrameGenNGEngine/inputs/NVNGX_DLSS_Vk.cpp
+--- a/FrameGenNGEngine/inputs/NVNGX_DLSS_Vk.cpp
++++ b/FrameGenNGEngine/inputs/NVNGX_DLSS_Vk.cpp
+@@ -29,6 +29,23 @@
+ static bool _skipInit = false;
+ static wchar_t const** paths;
+ 
++// Only normal runtime releases and the swapchain pre-exit hook own a live device.
++static void ReleaseTrackedVulkanFeature(unsigned int handleId)
++{
++    auto it = VkContexts.find(handleId);
++    if (it == VkContexts.end() || !it->second.feature || !vkDevice)
++        return;
++
++    if (State::Instance().currentFeature == it->second.feature.get())
++        State::Instance().currentFeature = nullptr;
++
++    vkDeviceWaitIdle(vkDevice);
++    std::this_thread::sleep_for(std::chrono::milliseconds(500));
++    it->second.feature.reset();
++    VkContexts.erase(handleId);
++    std::this_thread::sleep_for(std::chrono::milliseconds(500));
++}
++
+ void ReleaseBeamNGVulkanUpscalersBeforeShutdown()
+ {
+     std::vector<unsigned int> handles;
+@@ -43,9 +60,7 @@
+     LOG_INFO("BeamNG pre-exit: releasing {} Vulkan upscaler context(s) before device teardown", handles.size());
+     for (const auto handleId : handles)
+     {
+-        NVSDK_NGX_Handle handle { handleId };
+-        const auto result = NVSDK_NGX_VULKAN_ReleaseFeature(&handle);
+-        LOG_INFO("BeamNG pre-exit: Vulkan upscaler {} release result {:X}", handleId, (UINT) result);
++        ReleaseTrackedVulkanFeature(handleId);
+     }
+ }
+ 
+@@ -957,9 +972,24 @@
+     if (!InHandle)
+         return NVSDK_NGX_Result_Success;
+ 
+-    if (State::Instance().isShuttingDown && FGHooks::BeamNGShutdownRequested())
+-    {
+-        FGHooks::TraceBeamNGShutdownEvent("vulkan-ngx-release-feature-skipped-at-process-exit");
++    // FFX may call back after the swapchain hook freed InHandle, or after
++    // vkDestroyDevice on a passthrough run. Never inspect that pointer at exit.
++    if (FGHooks::BeamNGShutdownRequested())
++    {
++        if (!VkContexts.empty())
++        {
++            // No safe device boundary was observed. Leave remaining objects to
++            // process reclamation instead of running their Vulkan destructors.
++            for (auto& entry : VkContexts)
++            {
++                if (State::Instance().currentFeature == entry.second.feature.get())
++                    State::Instance().currentFeature = nullptr;
++                (void) entry.second.feature.release();
++            }
++            VkContexts.clear();
++            FGHooks::TraceBeamNGShutdownEvent("vulkan-exit-no-live-device-boundary");
++        }
++        FGHooks::TraceBeamNGShutdownEvent("vulkan-exit-late-release-ignored");
+         return NVSDK_NGX_Result_Success;
+     }
+ 
+@@ -989,22 +1019,7 @@
+     if (!shutdown)
+         LOG_INFO("releasing feature with id {0}", handleId);
+ 
+-    if (auto deviceContext = VkContexts[handleId].feature.get(); deviceContext)
+-    {
+-        if (deviceContext == State::Instance().currentFeature)
+-            State::Instance().currentFeature = nullptr;
+-
+-        vkDeviceWaitIdle(vkDevice);
+-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+-
+-        VkContexts[handleId].feature.reset();
+-        auto it = std::find_if(VkContexts.begin(), VkContexts.end(),
+-                               [&handleId](const auto& p) { return p.first == handleId; });
+-        VkContexts.erase(it);
+-    }
+-
+-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+-
++    ReleaseTrackedVulkanFeature(handleId);
+     return NVSDK_NGX_Result_Success;
+ }
+ 
+diff --git a/FrameGenNGEngine/misc/BeamNGHdrBridge.h b/FrameGenNGEngine/misc/BeamNGHdrBridge.h
+--- a/FrameGenNGEngine/misc/BeamNGHdrBridge.h
++++ b/FrameGenNGEngine/misc/BeamNGHdrBridge.h
+@@ -15,10 +15,7 @@
+ 
+ inline bool IsEnabled()
+ {
+-    // FidelityFX presents FP16 scRGB directly. Keep the conversion for the other DX12 paths.
+-    if (State::Instance().activeFgOutput == FGOutput::FSRFG)
+-        return false;
+-
++    // The startup profile aligns this setting with the installed DX12 encoder.
+     const auto* config = Config::Instance();
+     return config->ForceHDR.value_or_default() && config->UseHDR10.value_or_default();
+ }
+@@ -173,12 +170,38 @@
+     LOG_INFO("BeamNG HDR10 bridge {}", active ? "enabled for scRGB input" : "disabled for SDR input");
+ }
+ 
++// Only the two DX12 providers which consume PQ have an outer provider
++// swapchain and a separate DXGI presentation chain. Do not tag native scRGB.
++inline bool UsesPqProvider()
++{
++    const auto output = State::Instance().activeFgOutput;
++    return (output == FGOutput::DLSSG || output == FGOutput::XeFG) && IsEnabled();
++}
++
++inline std::atomic<HWND> pqWindow { nullptr };
++inline std::atomic_uint64_t pqRevision { 0 };
++
++inline void RequestPresentSync(HWND window)
++{
++    pqWindow.store(window, std::memory_order_release);
++    pqRevision.fetch_add(1, std::memory_order_release);
++}
++
++inline bool IsPqTarget(const DXGI_SWAP_CHAIN_DESC& desc, HWND window)
++{
++    return window != nullptr && desc.OutputWindow == window &&
++           desc.BufferDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
++}
++
+ inline bool ResolveForFormat(DXGI_FORMAT requestedFormat, bool currentMode, bool windowsHdrActive)
+ {
+     if (!IsEnabled() || !windowsHdrActive)
+         return false;
+ 
+-    if (requestedFormat == DXGI_FORMAT_UNKNOWN)
++    // A provider can immediately echo our translated format during negotiation.
++    // It may retain HDR, but never start HDR without a game request.
++    if (requestedFormat == DXGI_FORMAT_UNKNOWN ||
++        (requestedFormat == DXGI_FORMAT_R10G10B10A2_UNORM && UsesPqProvider()))
+         return currentMode;
+ 
+     return ShouldUseHdr10Bridge(
+diff --git a/FrameGenNGEngine/misc/BeamNGVkHdr.h b/FrameGenNGEngine/misc/BeamNGVkHdr.h
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/misc/BeamNGVkHdr.h
+@@ -0,0 +1,22 @@
++#pragma once
++#include <atomic>
++#include <cmath>
++
++namespace BeamNGVkHdr
++{
++inline std::atomic<float> peakNits { 1200.0f };
++
++inline bool ValidPeak(float nits)
++{
++    return std::isfinite(nits) && nits >= 80.0f && nits <= 10000.0f;
++}
++
++inline bool EnsureLuminance(float& low, float& high)
++{
++    if (std::isfinite(low) && low >= 0.0f && low < high && ValidPeak(high))
++        return false;
++    low = 0.0f;
++    high = peakNits.load(std::memory_order_relaxed);
++    return true;
++}
++}
+diff --git a/FrameGenNGEngine/resource_tracking/ResTrack_dx12.cpp b/FrameGenNGEngine/resource_tracking/ResTrack_dx12.cpp
+--- a/FrameGenNGEngine/resource_tracking/ResTrack_dx12.cpp
++++ b/FrameGenNGEngine/resource_tracking/ResTrack_dx12.cpp
+@@ -1,6 +1,7 @@
+ #include "pch.h"
+ #include "ResTrack_dx12.h"
+ #include <misc/BeamNGHdrBridge.h>
++#include <framegen/IFGFeature_Dx12.h>
+ 
+ #include <Config.h>
+ #include <State.h>
+@@ -240,7 +241,15 @@
+     const uint32_t width = s.currentSwapchainDesc.BufferDesc.Width;
+     const uint32_t height = s.currentSwapchainDesc.BufferDesc.Height;
+ 
+-    if (resDesc.Height != height || resDesc.Width != width)
++    // Browser views may exist before the first resize or use a scaled
++    // resolution. Track their identity, but retain the strict copy checks.
++    const bool browserFormat = resDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
++        resDesc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS || resDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
++        resDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || resDesc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
++        resDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
++    const bool trackUiView = s.activeFgOutput == FGOutput::FSRFG && browserFormat &&
++        resDesc.Width >= 640 && resDesc.Height >= 360 && resDesc.Width > resDesc.Height;
++    if (!trackUiView && (resDesc.Height != height || resDesc.Width != width))
+     {
+         // Need to make these tolarances global
+         const auto toleranceX = width / 20;
+@@ -1195,7 +1204,7 @@
+             if (offsetValid && (range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ||
+                                 range.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV))
+             {
+-                info.ranges.push_back({ offset, range.NumDescriptors, range.RangeType });
++                info.ranges.push_back({ offset, range.NumDescriptors, range.RangeType, range.BaseShaderRegister, range.RegisterSpace });
+             }
+ 
+             if (!offsetValid || range.NumDescriptors == UINT_MAX || offset > UINT_MAX - range.NumDescriptors)
+@@ -1586,7 +1595,55 @@
+     return true;
+ }
+ 
+-bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandList, UINT captureInfo)
++namespace
++{
++enum class UiStage : unsigned { RawDraw, RawIndexed, Table, Large, Candidate, Window, Draw, Bound, Root, TargetHeap, Target, TableHeap, Browser, Layout, Pair, Scene, Mask, Count };
++std::atomic_uint uiStages[static_cast<unsigned>(UiStage::Count)] {};
++void CountUiStage(UiStage stage)
++{
++    uiStages[static_cast<unsigned>(stage)].fetch_add(1, std::memory_order_relaxed);
++}
++
++// Sample each recording thread once per reporting interval. Avoid a
++// contended counter for every game draw or descriptor table update.
++template<UiStage stage> void ObserveUiPath()
++{
++    static thread_local UINT64 lastInterval = UINT64_MAX;
++    const auto interval = Hudfix_Dx12::ActiveUpscaleFrame() / 120;
++    if (interval != lastInterval)
++    {
++        CountUiStage(stage);
++        lastInterval = interval;
++    }
++}
++
++void ReportUiStages(bool tracking)
++{
++    static std::atomic_uint presents {};
++    if (presents.fetch_add(1, std::memory_order_relaxed) % 121 != 120)
++        return;
++    auto read = [](UiStage stage) {
++        return uiStages[static_cast<unsigned>(stage)].exchange(0, std::memory_order_relaxed);
++    };
++    LOG_DEBUG("FSR UI activity draw={} indexed={} tables={} tracking={} fix={} immediate={} widerChecks={}",
++              read(UiStage::RawDraw), read(UiStage::RawIndexed), read(UiStage::Table), tracking,
++              Config::Instance()->FGHUDFix.value_or_default(), Config::Instance()->FGImmediateCapture.value_or_default(),
++              read(UiStage::Large));
++    LOG_DEBUG("FSR UI candidates={} inWindow={} upscaled={} presented={} skip={} changed={} active={} current={} descriptor={}x{}",
++              read(UiStage::Candidate), read(UiStage::Window), Hudfix_Dx12::ActiveUpscaleFrame(),
++              Hudfix_Dx12::ActivePresentFrame(), Hudfix_Dx12::GetSkipStatus(), State::Instance().fgChanged,
++              State::Instance().currentFG && State::Instance().currentFG->IsActive(),
++              State::Instance().currentFeature != nullptr, State::Instance().currentSwapchainDesc.BufferDesc.Width,
++              State::Instance().currentSwapchainDesc.BufferDesc.Height);
++    LOG_DEBUG("FSR UI descriptor hits RTVheap={} SRVheap={} hdrBridge={}",
++              read(UiStage::TargetHeap), read(UiStage::TableHeap), BeamNGHdrBridge::IsActive());
++    LOG_DEBUG("FSR UI draws={} bindings={} roots={} targets={} browser={} layout={} HDRpairs={} scenes={} masks={}",
++              read(UiStage::Draw), read(UiStage::Bound), read(UiStage::Root), read(UiStage::Target),
++              read(UiStage::Browser), read(UiStage::Layout), read(UiStage::Pair), read(UiStage::Scene), read(UiStage::Mask));
++}
++}
++
++bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandList, UINT captureInfo, bool requirePair)
+ {
+     if (!_bindingTrackingEnabled.load(std::memory_order_acquire) ||
+         Config::Instance()->FGImmediateCapture.value_or_default())
+@@ -1598,6 +1655,196 @@
+ 
+     if (Hudfix_Dx12::SkipHudlessChecks())
+         return true;
++
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG)
++    {
++        CountUiStage(UiStage::Bound);
++        // BeamNG uiComposite uses a full-display premultiplied browser texture at t0.
++        // Never treat arbitrary same-size postprocessing resources as UI.
++        const auto root = state->graphicsRootSignatureInfo;
++        if (!root || !root->pixelShaderRootAccess || state->renderTargetCount != 1)
++            return false;
++        CountUiStage(UiStage::Root);
++        ResourceInfo target {};
++        const auto& display = State::Instance().currentSwapchainDesc.BufferDesc;
++        if (GetHeapByCpuHandleRTV(state->renderTargets[0]))
++            CountUiStage(UiStage::TargetHeap);
++        const bool hasTarget = ResolveRenderTargetBinding(state->renderTargets[0], target);
++        if (hasTarget)
++        {
++            target.captureInfo |= captureInfo;
++            CountUiStage(UiStage::Target);
++        }
++        // uiComposite binds the browser and the pre-composite HDR scene
++        // at t0 and t1. Both can be in one table or in separate ranges.
++        auto findPixelTexture = [&](UINT slot, ResourceInfo& texture, bool scaledBrowser = false)
++        {
++            for (UINT i = 0; i < root->parameters.size(); ++i)
++            {
++                if (!(state->graphicsTableMask & (UINT64_C(1) << i)))
++                    continue;
++                const auto& table = root->parameters[i];
++                if (table.visibility != D3D12_SHADER_VISIBILITY_PIXEL && table.visibility != D3D12_SHADER_VISIBILITY_ALL)
++                    continue;
++                const auto address = state->graphicsTables[i];
++                auto heap = GetHeapByGpuHandleGR(address);
++                UINT base = 0;
++                if (!heap || !heap->GetGpuIndex(address, base) || base >= heap->numDescriptors)
++                    continue;
++                CountUiStage(UiStage::TableHeap);
++                for (UINT j = 0; j < table.rangeCount; ++j)
++                {
++                    const auto& range = root->ranges[table.firstRange + j];
++                    if (range.type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV || range.space || range.shaderRegister > slot)
++                        continue;
++                    const UINT relative = slot - range.shaderRegister;
++                    if (relative >= range.count || range.offset >= heap->numDescriptors - base ||
++                        relative >= heap->numDescriptors - base - range.offset)
++                        continue;
++                    return heap->GetByIndex(base + range.offset + relative, texture) && texture.buffer &&
++                           texture.buffer != target.buffer && texture.type == SRV &&
++                           ((texture.width == display.Width && texture.height == display.Height) ||
++                            (scaledBrowser && texture.width >= display.Width / 2 && texture.width <= display.Width * 2 &&
++                             texture.height >= display.Height / 2 && texture.height <= display.Height * 2 &&
++                             std::abs(double(texture.width) * display.Height - double(texture.height) * display.Width)
++                                 <= double(display.Width) + display.Height));
++                }
++            }
++            return false;
++        };
++
++        ResourceInfo ui {};
++        const bool fullSize = findPixelTexture(0, ui);
++        const auto frame = Hudfix_Dx12::ActiveUpscaleFrame();
++        if (frame % 121 == 0 && spdlog::default_logger()->should_log(spdlog::level::debug))
++        {
++            ResourceInfo second {};
++            const bool paired = findPixelTexture(1, second);
++            LOG_DEBUG("FSR UI formats frame={} target={} {}x{} t0={} {}x{} full={} t1={} {}x{} paired={} paused={}",
++                      frame, static_cast<int>(target.format), target.width, target.height,
++                      static_cast<int>(ui.format), ui.width, ui.height, fullSize,
++                      static_cast<int>(second.format), second.width, second.height, paired,
++                      State::Instance().currentFG && State::Instance().currentFG->IsPaused());
++        }
++        // The same CEF pair is drawn into FP16 with native scRGB and before the HDR10 blit.
++        const bool nativeScRgb = display.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
++        const bool intermediate = hasTarget && (nativeScRgb ||
++            (BeamNGHdrBridge::IsActive() && display.Format == DXGI_FORMAT_R10G10B10A2_UNORM)) &&
++            target.format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
++            target.width == display.Width && target.height == display.Height;
++        // SDR UI is composited in-place. The target may be an intermediate
++        // full-size texture, not the IDXGISwapChain back buffer.
++        const bool sdrTarget = hasTarget && !BeamNGHdrBridge::IsActive() &&
++            display.Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
++            target.format == display.Format && target.width == display.Width &&
++            target.height == display.Height && target.state == D3D12_RESOURCE_STATE_RENDER_TARGET;
++        if (!fullSize && !((intermediate || sdrTarget) && findPixelTexture(0, ui, true)))
++            return false;
++        CountUiStage(UiStage::Browser);
++        if (!hasTarget && !BeamNGHdrBridge::IsActive())
++            return false;
++        switch (ui.format)
++        {
++        case DXGI_FORMAT_R8G8B8A8_UNORM:
++        case DXGI_FORMAT_B8G8R8A8_UNORM:
++        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
++        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
++        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++            break;
++        default:
++            return false;
++        }
++        const auto desc = ui.buffer->GetDesc();
++        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 ||
++            desc.SampleDesc.Count != 1 || desc.MipLevels != 1)
++            return false;
++
++        auto* fg = State::Instance().currentFG;
++        if (!fg || !fg->IsActive() || fg->IsPaused())
++            return false;
++        CountUiStage(UiStage::Layout);
++        const auto index = fg->GetIndexWillBeDispatched();
++        auto capture = [&](FG_ResourceType type, const ResourceInfo& input)
++        {
++            Dx12Resource copy {};
++            copy.type = type;
++            copy.resource = input.buffer;
++            copy.width = input.width;
++            copy.height = input.height;
++            copy.cmdList = commandList;
++            copy.state = input.buffer == target.buffer ? D3D12_RESOURCE_STATE_RENDER_TARGET
++                                                      : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++            copy.frameIndex = index;
++            copy.validity = FG_ResourceValidity::ValidNow;
++            return fg->SetResource(&copy);
++        };
++
++        // Save both inputs before BeamNG blends CEF. CopyResource restores
++        // their original states before the recorded draw executes.
++        if (sdrTarget)
++        {
++            if ((ui.format != DXGI_FORMAT_B8G8R8A8_UNORM && ui.format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) ||
++                Config::Instance()->FGDrawUIOverFG.value_or_default() ||
++                Hudfix_Dx12::ActiveUpscaleFrame() <= Hudfix_Dx12::ActivePresentFrame())
++                return false;
++            const auto color = target.buffer->GetDesc();
++            if (color.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
++                color.Format != display.Format || color.Width != display.Width || color.Height != display.Height ||
++                color.MipLevels != 1 || color.SampleDesc.Count != 1 || color.DepthOrArraySize != 1)
++                return false;
++            if (!capture(FG_ResourceType::UIColor, ui))
++                return false;
++            CountUiStage(UiStage::Mask);
++            if (!capture(FG_ResourceType::HudlessColor, target))
++                return false;
++            CountUiStage(UiStage::Scene);
++            if (frame % 121 == 0)
++                LOG_DEBUG("FSR pre-UI copy frame={} slot={} scene={}x{} browser={}x{}", frame, index,
++                          target.width, target.height, ui.width, ui.height);
++            return true;
++        }
++        ResourceInfo scene {};
++        // BeamNG 0.41 composites the scaled browser before the final FP16 to RGB10 blit.
++        // Consume only coverage. The scene has not passed the final output transform yet.
++        if (intermediate)
++        {
++            if (ui.format != DXGI_FORMAT_B8G8R8A8_UNORM || !findPixelTexture(1, scene) ||
++                scene.format != target.format || scene.buffer == ui.buffer ||
++                Config::Instance()->FGDrawUIOverFG.value_or_default())
++                return false;
++            CountUiStage(UiStage::Pair);
++            if (!capture(FG_ResourceType::UIColor, ui))
++                return false;
++            CountUiStage(UiStage::Mask);
++            return true;
++        }
++        const bool matchingTarget = hasTarget && target.width == display.Width &&
++            target.height == display.Height && target.format == display.Format;
++        const bool hdrPair = BeamNGHdrBridge::IsActive() && (!hasTarget || matchingTarget) &&
++            display.Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
++            findPixelTexture(1, scene) && scene.format == display.Format && scene.buffer != ui.buffer &&
++            scene.buffer->GetDesc().MipLevels == 1;
++        // A batched draw is eligible only when BOTH uiComposite shader
++        // inputs and the destination agree. Never guess from its size.
++        if ((requirePair || BeamNGHdrBridge::IsActive()) && (!hdrPair || !matchingTarget ||
++            scene.buffer->GetDesc().SampleDesc.Count != 1 || scene.buffer->GetDesc().DepthOrArraySize != 1))
++            return false;
++        if (hdrPair)
++        {
++            CountUiStage(UiStage::Pair);
++            if (!capture(FG_ResourceType::HudlessColor, scene))
++                return false;
++            // ValidNow prevents replacement by later draws in this slot.
++        }
++        else if (!hasTarget || !Hudfix_Dx12::CheckForHudless(commandList, &target, target.state))
++            return false;
++        CountUiStage(UiStage::Scene);
++        if (!capture(FG_ResourceType::UIColor, ui))
++            return false;
++        CountUiStage(UiStage::Mask);
++        return true;
++    }
+ 
+     if (!Config::Instance()->FGHudfixDisableSGR.value_or_default())
+     {
+@@ -1688,6 +1935,8 @@
+ void ResTrack_Dx12::hkSetGraphicsRootDescriptorTable(ID3D12GraphicsCommandList* This, UINT RootParameterIndex,
+                                                      D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
+ {
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG)
++        ObserveUiPath<UiStage::Table>();
+     bool persistentBinding = false;
+     if (This != MenuOverlayDx::MenuCommandList() && !Hudfix_Dx12::SkipHudlessChecks())
+     {
+@@ -2130,6 +2379,33 @@
+ void ResTrack_Dx12::hkDrawInstanced(ID3D12GraphicsCommandList* This, UINT VertexCountPerInstance, UINT InstanceCount,
+                                     UINT StartVertexLocation, UINT StartInstanceLocation)
+ {
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG)
++        ObserveUiPath<UiStage::RawDraw>();
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG && Config::Instance()->FGHUDFix.value_or_default())
++    {
++
++        if (VertexCountPerInstance >= 3 && VertexCountPerInstance <= 12 && InstanceCount == 1 && This != MenuOverlayDx::MenuCommandList())
++        {
++            CountUiStage(UiStage::Candidate);
++            if (Hudfix_Dx12::ActiveUpscaleFrame() > Hudfix_Dx12::ActivePresentFrame())
++                CountUiStage(UiStage::Window);
++            if (IsHudFixActive())
++            {
++                CountUiStage(UiStage::Draw);
++                ProcessGraphicsBindings(This, CaptureInfo::DrawInstanced);
++            }
++        }
++        else if (VertexCountPerInstance > 12 && InstanceCount == 1 &&
++                 This != MenuOverlayDx::MenuCommandList() &&
++                 Hudfix_Dx12::ActiveUpscaleFrame() > Hudfix_Dx12::ActivePresentFrame() &&
++                 IsHudFixActive())
++        {
++            CountUiStage(UiStage::Large);
++            ProcessGraphicsBindings(This, CaptureInfo::DrawInstanced, true);
++        }
++        o_DrawInstanced(This, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
++        return;
++    }
+     o_DrawInstanced(This, VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
+ 
+     if (!IsHudFixActive())
+@@ -2242,6 +2518,37 @@
+                                            UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation,
+                                            UINT StartInstanceLocation)
+ {
++    // Snapshot the bound scene before the indexed UI pass. The original draw
++    // must run exactly once even when no eligible target was found.
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG)
++        ObserveUiPath<UiStage::RawIndexed>();
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG && Config::Instance()->FGHUDFix.value_or_default())
++    {
++
++        if (IndexCountPerInstance >= 3 && IndexCountPerInstance <= 12 && InstanceCount == 1 && This != MenuOverlayDx::MenuCommandList())
++        {
++            CountUiStage(UiStage::Candidate);
++            if (Hudfix_Dx12::ActiveUpscaleFrame() > Hudfix_Dx12::ActivePresentFrame())
++                CountUiStage(UiStage::Window);
++            if (IsHudFixActive())
++            {
++                CountUiStage(UiStage::Draw);
++                ProcessGraphicsBindings(This, CaptureInfo::DrawIndexedInstanced);
++            }
++        }
++        else if (IndexCountPerInstance > 12 && InstanceCount == 1 &&
++                 This != MenuOverlayDx::MenuCommandList() &&
++                 Hudfix_Dx12::ActiveUpscaleFrame() > Hudfix_Dx12::ActivePresentFrame() &&
++                 IsHudFixActive())
++        {
++            CountUiStage(UiStage::Large);
++            ProcessGraphicsBindings(This, CaptureInfo::DrawIndexedInstanced, true);
++        }
++        o_DrawIndexedInstanced(This, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation,
++                               StartInstanceLocation);
++        return;
++    }
++
+     o_DrawIndexedInstanced(This, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation,
+                            StartInstanceLocation);
+ 
+@@ -2462,6 +2769,94 @@
+ 
+ #pragma endregion
+ 
++// Compare only identities of the sampled DX12 entry points. Never keep
++// a game command list or insert work into it for diagnostics.
++namespace {
++std::atomic<void*> probeDraw{}, probeIndexed{}, probeTable{};
++}
++void ReportFsrCommandPath(ID3D12GraphicsCommandList* list)
++{
++    if (!list) return;
++    auto** methods = *reinterpret_cast<void***>(list);
++    LOG_DEBUG("FSR command path type={} probeReady={} sameDraw={} sameIndexed={} sameGraphicsTable={}",
++              static_cast<unsigned>(list->GetType()), probeDraw.load() != nullptr,
++              methods[12] == probeDraw.load(), methods[13] == probeIndexed.load(),
++              methods[32] == probeTable.load());
++}
++
++namespace {
++std::atomic_bool fsrPathAttempted {};
++std::atomic<void*> startupRoot {}, startupHeaps {};
++using FsrRoot = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12RootSignature*);
++using FsrHeaps = void (STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, ID3D12DescriptorHeap* const*);
++FsrRoot fsrRoot = nullptr;
++FsrHeaps fsrHeaps = nullptr;
++void STDMETHODCALLTYPE RecordFsrRoot(ID3D12GraphicsCommandList* list, ID3D12RootSignature* signature)
++{
++    fsrRoot(list, signature);
++    ResTrack_Dx12::OnSetGraphicsRootSignature(list, signature);
++}
++void STDMETHODCALLTYPE RecordFsrHeaps(ID3D12GraphicsCommandList* list, UINT count, ID3D12DescriptorHeap* const* heaps)
++{
++    fsrHeaps(list, count, heaps);
++    ResTrack_Dx12::OnSetDescriptorHeaps(list, count, heaps);
++}
++}
++
++// The FFX dispatch can receive a different graphics implementation from
++// the temporary list created at startup. Bind only once per device, without
++// retaining, closing or resetting the game-owned list.
++void ResTrack_Dx12::TrackFsrGraphics(ID3D12GraphicsCommandList* list)
++{
++    if (!list || fsrPathAttempted.load() || !startupRoot.load() ||
++        list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT ||
++        !Config::Instance()->FGHUDFix.value_or_default() ||
++        State::Instance().isShuttingDown || fsrPathAttempted.exchange(true))
++        return;
++
++    auto** methods = *reinterpret_cast<void***>(list);
++    if (DetourTransactionBegin() != NO_ERROR)
++        return;
++    LONG result = DetourUpdateThread(GetCurrentThread());
++    auto bind = [&](auto& original, int index, auto callback)
++    {
++        if (result != NO_ERROR) return;
++        original = reinterpret_cast<std::remove_reference_t<decltype(original)>>(methods[index]);
++        result = DetourAttach(reinterpret_cast<PVOID*>(&original), reinterpret_cast<PVOID>(callback));
++    };
++    bind(o_Reset, 10, hkReset);
++    bind(o_ClearState, 11, hkClearState);
++    bind(o_DrawInstanced, 12, hkDrawInstanced);
++    bind(o_DrawIndexedInstanced, 13, hkDrawIndexedInstanced);
++    bind(o_SetGraphicsRootDescriptorTable, 32, hkSetGraphicsRootDescriptorTable);
++    bind(o_OMSetRenderTargets, 46, hkOMSetRenderTargets);
++    // Shared entry points already feed the tracker through D3D12Hooks.
++    if (methods[30] != startupRoot.load()) bind(fsrRoot, 30, RecordFsrRoot);
++    if (methods[28] != startupHeaps.load()) bind(fsrHeaps, 28, RecordFsrHeaps);
++    if (result == NO_ERROR)
++        result = DetourTransactionCommit();
++    else
++        DetourTransactionAbort();
++    if (result != NO_ERROR)
++    {
++        o_Reset = nullptr;
++        o_ClearState = nullptr;
++        o_DrawInstanced = nullptr;
++        o_DrawIndexedInstanced = nullptr;
++        o_SetGraphicsRootDescriptorTable = nullptr;
++        o_OMSetRenderTargets = nullptr;
++        fsrRoot = nullptr;
++        fsrHeaps = nullptr;
++        LOG_WARN("FSR UI tracking unavailable, using fallback: {}", result);
++        return;
++    }
++    probeDraw.store(methods[12]);
++    probeIndexed.store(methods[13]);
++    probeTable.store(methods[32]);
++    _bindingTrackingEnabled.store(true, std::memory_order_release);
++    LOG_INFO("FSR native graphics tracking ready: separateRoot={} separateHeaps={}", fsrRoot != nullptr, fsrHeaps != nullptr);
++}
++
+ void ResTrack_Dx12::HookCommandList(ID3D12Device* InDevice)
+ {
+ 
+@@ -2484,76 +2879,89 @@
+             PVOID* pVTable = *(PVOID**) realCL;
+             const bool persistentBindings = Config::Instance()->FGHudfixPersistentBindings.value_or_default();
+ 
+-            // Persistent command-list binding invalidation
+-            if (persistentBindings)
+-            {
+-                o_Reset = (PFN_Reset) pVTable[10];
+-                o_ClearState = (PFN_ClearState) pVTable[11];
+-            }
+-
+-            // hudless shader
+-            o_OMSetRenderTargets = (PFN_OMSetRenderTargets) pVTable[46];
+-            o_SetGraphicsRootDescriptorTable = (PFN_SetGraphicsRootDescriptorTable) pVTable[32];
+-
+-            o_DrawInstanced = (PFN_DrawInstanced) pVTable[12];
+-            o_DrawIndexedInstanced = (PFN_DrawIndexedInstanced) pVTable[13];
+-            o_Dispatch = (PFN_Dispatch) pVTable[14];
+-
+-            // hudless compute
+-            o_SetComputeRootDescriptorTable = (PFN_SetComputeRootDescriptorTable) pVTable[31];
+-
+-            if (o_OMSetRenderTargets != nullptr)
+-            {
+-                DetourTransactionBegin();
+-                DetourUpdateThread(GetCurrentThread());
+-
+-                // Only needed for hudfix
+-                if (State::Instance().activeFgInput == FGInput::Upscaler)
++            if (persistentBindings && State::Instance().activeFgOutput == FGOutput::FSRFG &&
++                State::Instance().activeFgInput == FGInput::Upscaler)
++            {
++                auto** startup = *reinterpret_cast<void***>(commandList);
++                startupHeaps.store(startup[28]);
++                startupRoot.store(startup[30]);
++            }
++            else
++            {
++                // Persistent command-list binding invalidation
++                if (persistentBindings)
+                 {
+-                    if (o_Reset != nullptr)
+-                        DetourAttach(&(PVOID&) o_Reset, hkReset);
+-                    if (o_ClearState != nullptr)
+-                        DetourAttach(&(PVOID&) o_ClearState, hkClearState);
+-
+-                    if (o_OMSetRenderTargets != nullptr)
+-                        DetourAttach(&(PVOID&) o_OMSetRenderTargets, hkOMSetRenderTargets);
+-
+-                    if (o_SetGraphicsRootDescriptorTable != nullptr)
+-                        DetourAttach(&(PVOID&) o_SetGraphicsRootDescriptorTable, hkSetGraphicsRootDescriptorTable);
+-
+-                    if (o_SetComputeRootDescriptorTable != nullptr)
+-                        DetourAttach(&(PVOID&) o_SetComputeRootDescriptorTable, hkSetComputeRootDescriptorTable);
+-
+-                    if (o_DrawIndexedInstanced != nullptr)
+-                        DetourAttach(&(PVOID&) o_DrawIndexedInstanced, hkDrawIndexedInstanced);
+-
+-                    if (o_DrawInstanced != nullptr)
+-                        DetourAttach(&(PVOID&) o_DrawInstanced, hkDrawInstanced);
+-
+-                    if (o_Dispatch != nullptr)
+-                        DetourAttach(&(PVOID&) o_Dispatch, hkDispatch);
++                    o_Reset = (PFN_Reset) pVTable[10];
++                    o_ClearState = (PFN_ClearState) pVTable[11];
+                 }
+ 
+-                auto detourResult = DetourTransactionCommit();
+-                if (detourResult != NO_ERROR)
++                // hudless shader
++                o_OMSetRenderTargets = (PFN_OMSetRenderTargets) pVTable[46];
++                o_SetGraphicsRootDescriptorTable = (PFN_SetGraphicsRootDescriptorTable) pVTable[32];
++
++                o_DrawInstanced = (PFN_DrawInstanced) pVTable[12];
++                o_DrawIndexedInstanced = (PFN_DrawIndexedInstanced) pVTable[13];
++                o_Dispatch = (PFN_Dispatch) pVTable[14];
++
++                // hudless compute
++                o_SetComputeRootDescriptorTable = (PFN_SetComputeRootDescriptorTable) pVTable[31];
++
++                if (o_OMSetRenderTargets != nullptr)
+                 {
+-                    LOG_ERROR("Failed to hook CommandList methods: {:X}", detourResult);
+-                    _bindingTrackingEnabled.store(false, std::memory_order_release);
+-                    o_Reset = nullptr;
+-                    o_ClearState = nullptr;
+-                    o_OMSetRenderTargets = nullptr;
+-                    o_SetGraphicsRootDescriptorTable = nullptr;
+-                    o_DrawInstanced = nullptr;
+-                    o_DrawIndexedInstanced = nullptr;
+-                    o_Dispatch = nullptr;
+-                    o_SetComputeRootDescriptorTable = nullptr;
++                    DetourTransactionBegin();
++                    DetourUpdateThread(GetCurrentThread());
++
++                    // Only needed for hudfix
++                    if (State::Instance().activeFgInput == FGInput::Upscaler)
++                    {
++                        if (o_Reset != nullptr)
++                            DetourAttach(&(PVOID&) o_Reset, hkReset);
++                        if (o_ClearState != nullptr)
++                            DetourAttach(&(PVOID&) o_ClearState, hkClearState);
++
++                        if (o_OMSetRenderTargets != nullptr)
++                            DetourAttach(&(PVOID&) o_OMSetRenderTargets, hkOMSetRenderTargets);
++
++                        if (o_SetGraphicsRootDescriptorTable != nullptr)
++                            DetourAttach(&(PVOID&) o_SetGraphicsRootDescriptorTable, hkSetGraphicsRootDescriptorTable);
++
++                        if (o_SetComputeRootDescriptorTable != nullptr)
++                            DetourAttach(&(PVOID&) o_SetComputeRootDescriptorTable, hkSetComputeRootDescriptorTable);
++
++                        if (o_DrawIndexedInstanced != nullptr)
++                            DetourAttach(&(PVOID&) o_DrawIndexedInstanced, hkDrawIndexedInstanced);
++
++                        if (o_DrawInstanced != nullptr)
++                            DetourAttach(&(PVOID&) o_DrawInstanced, hkDrawInstanced);
++
++                        if (o_Dispatch != nullptr)
++                            DetourAttach(&(PVOID&) o_Dispatch, hkDispatch);
++                    }
++
++                    auto detourResult = DetourTransactionCommit();
++                    if (detourResult != NO_ERROR)
++                    {
++                        LOG_ERROR("Failed to hook CommandList methods: {:X}", detourResult);
++                        _bindingTrackingEnabled.store(false, std::memory_order_release);
++                        o_Reset = nullptr;
++                        o_ClearState = nullptr;
++                        o_OMSetRenderTargets = nullptr;
++                        o_SetGraphicsRootDescriptorTable = nullptr;
++                        o_DrawInstanced = nullptr;
++                        o_DrawIndexedInstanced = nullptr;
++                        o_Dispatch = nullptr;
++                        o_SetComputeRootDescriptorTable = nullptr;
++                    }
++                    else if (State::Instance().activeFgInput == FGInput::Upscaler)
++                    {
++                        probeDraw.store(pVTable[12]);
++                        probeIndexed.store(pVTable[13]);
++                        probeTable.store(pVTable[32]);
++                        _bindingTrackingEnabled.store(persistentBindings, std::memory_order_release);
++                    }
+                 }
+-                else if (State::Instance().activeFgInput == FGInput::Upscaler)
+-                {
+-                    _bindingTrackingEnabled.store(persistentBindings, std::memory_order_release);
+-                }
+-            }
+-
++
++            }
+             commandList->Close();
+             commandList->Release();
+         }
+@@ -2696,6 +3104,8 @@
+         DetourDetach(&(PVOID&) o_CopyDescriptorsSimple, hkCopyDescriptorsSimple);
+ 
+     // CommandList
++    if (fsrRoot) DetourDetach(&(PVOID&) fsrRoot, RecordFsrRoot);
++    if (fsrHeaps) DetourDetach(&(PVOID&) fsrHeaps, RecordFsrHeaps);
+     if (o_Reset != nullptr)
+         DetourDetach(&(PVOID&) o_Reset, hkReset);
+     if (o_ClearState != nullptr)
+@@ -2735,6 +3145,11 @@
+         o_CopyDescriptorsSimple = nullptr;
+ 
+         // CommandList
++        fsrRoot = nullptr;
++        fsrHeaps = nullptr;
++        startupRoot.store(nullptr);
++        startupHeaps.store(nullptr);
++        fsrPathAttempted.store(false);
+         o_Reset = nullptr;
+         o_ClearState = nullptr;
+         o_OMSetRenderTargets = nullptr;
+@@ -2781,6 +3196,8 @@
+     // o_CopyDescriptors = nullptr;
+     // o_CopyDescriptorsSimple = nullptr;
+ 
++    if (fsrRoot) DetourDetach(&(PVOID&) fsrRoot, RecordFsrRoot);
++    if (fsrHeaps) DetourDetach(&(PVOID&) fsrHeaps, RecordFsrHeaps);
+     if (o_Reset != nullptr)
+         DetourDetach(&(PVOID&) o_Reset, hkReset);
+ 
+@@ -2812,6 +3229,11 @@
+     }
+     else
+     {
++        fsrRoot = nullptr;
++        fsrHeaps = nullptr;
++        startupRoot.store(nullptr);
++        startupHeaps.store(nullptr);
++        fsrPathAttempted.store(false);
+         o_Reset = nullptr;
+         o_ClearState = nullptr;
+         o_OMSetRenderTargets = nullptr;
+@@ -2831,6 +3253,8 @@
+ {
+     LOG_DEBUG("");
+ 
++    if (State::Instance().activeFgOutput == FGOutput::FSRFG)
++        ReportUiStages(_bindingTrackingEnabled.load(std::memory_order_acquire));
+     auto hfIndex = Hudfix_Dx12::ActivePresentFrame() % BUFFER_COUNT;
+ 
+     if (!_useShards)
+diff --git a/FrameGenNGEngine/resource_tracking/ResTrack_dx12.h b/FrameGenNGEngine/resource_tracking/ResTrack_dx12.h
+--- a/FrameGenNGEngine/resource_tracking/ResTrack_dx12.h
++++ b/FrameGenNGEngine/resource_tracking/ResTrack_dx12.h
+@@ -566,6 +566,8 @@
+     UINT offset = 0;
+     UINT count = 0;
+     D3D12_DESCRIPTOR_RANGE_TYPE type = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
++    UINT shaderRegister = 0;
++    UINT space = 0;
+ };
+ 
+ struct RootParameterTableInfo
+@@ -653,7 +655,7 @@
+     static bool ProcessDescriptorTableBinding(ID3D12GraphicsCommandList* commandList, const RootSignatureInfo* rootInfo,
+                                               UINT rootParameterIndex, const HeapInfo* boundHeap, SIZE_T baseHandle,
+                                               UINT captureInfo, bool graphics);
+-    static bool ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandList, UINT captureInfo);
++    static bool ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandList, UINT captureInfo, bool requirePair = false);
+     static bool ProcessComputeBindings(ID3D12GraphicsCommandList* commandList, UINT captureInfo);
+ 
+     static void hkCopyDescriptors(ID3D12Device* This, UINT NumDestDescriptorRanges,
+@@ -742,6 +744,7 @@
+     static void OnSetGraphicsRootSignature(ID3D12GraphicsCommandList* commandList, ID3D12RootSignature* rootSignature);
+     static void OnSetComputeRootSignature(ID3D12GraphicsCommandList* commandList, ID3D12RootSignature* rootSignature);
+ 
++    static void TrackFsrGraphics(ID3D12GraphicsCommandList* list);
+     static void HookDevice(ID3D12Device* device);
+     static void ReleaseHooks();
+     static void ReleaseDeviceHooks();
+diff --git a/FrameGenNGEngine/shaders/camera_motion/CM_Dx12.cpp b/FrameGenNGEngine/shaders/camera_motion/CM_Dx12.cpp
+--- a/FrameGenNGEngine/shaders/camera_motion/CM_Dx12.cpp
++++ b/FrameGenNGEngine/shaders/camera_motion/CM_Dx12.cpp
+@@ -21,7 +21,8 @@
+ 
+ ID3D12Resource* CM_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, int InIndex, ID3D12Resource* InVelocity,
+                                   D3D12_RESOURCE_STATES InVelocityState, ID3D12Resource* InDepth,
+-                                  D3D12_RESOURCE_STATES InDepthState, const CMConstants& InConstants)
++                                  D3D12_RESOURCE_STATES InDepthState, const CMConstants& InConstants,
++                                  ID3D12Resource* previousDepth, D3D12_RESOURCE_STATES previousState)
+ {
+     if (!_init || InCmdList == nullptr || InVelocity == nullptr || InDepth == nullptr || InIndex < 0 ||
+         InIndex >= BUFFER_COUNT)
+@@ -48,6 +49,8 @@
+ 
+     CreateShaderResourceView(_device, InVelocity, currentHeap.GetSrvCPU(0));
+     CreateShaderResourceView(_device, InDepth, currentHeap.GetSrvCPU(1));
++    if (previousDepth)
++        CreateShaderResourceView(_device, previousDepth, currentHeap.GetSrvCPU(2));
+     CreateUnorderedAccessView(_device, buffer, currentHeap.GetUavCPU(0), 0);
+ 
+     if (!CreateConstantsBuffer(_device, _constantBuffers[InIndex], InConstants, currentHeap.GetCbvCPU(0)))
+@@ -59,6 +62,8 @@
+     std::vector<D3D12_RESOURCE_BARRIER> barriers;
+     Transition(barriers, InVelocity, InVelocityState, true);
+     Transition(barriers, InDepth, InDepthState, true);
++    if (previousDepth)
++        Transition(barriers, previousDepth, previousState, true);
+ 
+     if (!barriers.empty())
+         InCmdList->ResourceBarrier((UINT) barriers.size(), barriers.data());
+@@ -77,13 +82,15 @@
+     barriers.clear();
+     Transition(barriers, InVelocity, InVelocityState, false);
+     Transition(barriers, InDepth, InDepthState, false);
++    if (previousDepth)
++        Transition(barriers, previousDepth, previousState, false);
+     barriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(buffer));
+     InCmdList->ResourceBarrier((UINT) barriers.size(), barriers.data());
+ 
+     return buffer;
+ }
+ 
+-CM_Dx12::CM_Dx12(std::string InName, ID3D12Device* InDevice) : Shader_Dx12(InName, InDevice)
++CM_Dx12::CM_Dx12(std::string InName, ID3D12Device* InDevice, const char* customShader) : Shader_Dx12(InName, InDevice)
+ {
+     if (InDevice == nullptr)
+     {
+@@ -93,7 +100,7 @@
+ 
+     LOG_DEBUG("{0} start!", _name);
+ 
+-    if (!SetupRootSignature(InDevice, 2, 1, 1))
++    if (!SetupRootSignature(InDevice, customShader ? 3 : 2, 1, 1))
+     {
+         LOG_ERROR("Failed to setup root signature");
+         return;
+@@ -115,7 +122,14 @@
+         }
+     }
+ 
+-    if (!CreateComputePipeline(InDevice, &_pipelineState, CM_cso, sizeof(CM_cso), cmCode.c_str()))
++    if (customShader)
++    {
++        Microsoft::WRL::ComPtr<ID3DBlob> shader;
++        shader.Attach(CompileShader(customShader, "CSMain", "cs_5_1"));
++        if (!shader || !CreateComputeShader(InDevice, _rootSignature, &_pipelineState, shader.Get(), {}))
++            return;
++    }
++    else if (!CreateComputePipeline(InDevice, &_pipelineState, CM_cso, sizeof(CM_cso), cmCode.c_str()))
+     {
+         LOG_ERROR("[{0}] Failed to create compute pipeline", _name);
+         return;
+diff --git a/FrameGenNGEngine/shaders/camera_motion/CM_Dx12.h b/FrameGenNGEngine/shaders/camera_motion/CM_Dx12.h
+--- a/FrameGenNGEngine/shaders/camera_motion/CM_Dx12.h
++++ b/FrameGenNGEngine/shaders/camera_motion/CM_Dx12.h
+@@ -24,9 +24,11 @@
+     // Output is a R16G16_FLOAT texture of the velocity's size, left in UNORDERED_ACCESS
+     ID3D12Resource* Dispatch(ID3D12GraphicsCommandList* InCmdList, int InIndex, ID3D12Resource* InVelocity,
+                              D3D12_RESOURCE_STATES InVelocityState, ID3D12Resource* InDepth,
+-                             D3D12_RESOURCE_STATES InDepthState, const CMConstants& InConstants);
++                             D3D12_RESOURCE_STATES InDepthState, const CMConstants& InConstants,
++                             ID3D12Resource* previousDepth = nullptr,
++                             D3D12_RESOURCE_STATES previousState = D3D12_RESOURCE_STATE_COMMON);
+ 
+-    CM_Dx12(std::string InName, ID3D12Device* InDevice);
++    CM_Dx12(std::string InName, ID3D12Device* InDevice, const char* customShader = nullptr);
+ 
+     ~CM_Dx12();
+ };
+diff --git a/FrameGenNGEngine/wrapped/BeamPqOutput.h b/FrameGenNGEngine/wrapped/BeamPqOutput.h
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/wrapped/BeamPqOutput.h
+@@ -0,0 +1,149 @@
++#pragma once
++#include <d3d12.h>
++#include <dxgi1_6.h>
++#include <wrl/client.h>
++#include <vector>
++#include <memory>
++#include "BeamPqShaders.h"
++
++// Separate the provider-facing HDR10 buffers from the Windows scRGB surface.
++// One immutable command list per buffer, executed on that buffer's present queue.
++class BeamPqOutput
++{
++    template<class T> using Ref = Microsoft::WRL::ComPtr<T>;
++    struct Slot {
++        Ref<ID3D12Resource> input;
++        Ref<ID3D12CommandAllocator> alloc;
++        Ref<ID3D12GraphicsCommandList> list;
++        UINT64 done = 0;
++    };
++    Ref<ID3D12CommandQueue> queue;
++    Ref<ID3D12RootSignature> root;
++    Ref<ID3D12PipelineState> pipeline;
++    Ref<ID3D12DescriptorHeap> srv, rtv;
++    Ref<ID3D12Fence> fence;
++    std::vector<Slot> slots;
++    UINT64 serial = 0;
++    bool Wait(UINT64 value) const
++    {
++        if (!value || fence->GetCompletedValue() >= value) return true;
++        HANDLE event = CreateEventW(nullptr,FALSE,FALSE,nullptr);
++        if (!event) return false;
++        bool ok = SUCCEEDED(fence->SetEventOnCompletion(value,event)) &&
++                  WaitForSingleObject(event, 3000) == WAIT_OBJECT_0;
++        CloseHandle(event);
++        return ok;
++    }
++
++  public:
++    static constexpr auto providerFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
++    static constexpr auto displayFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
++    static constexpr auto displaySpace = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
++    HRESULT Buffer(UINT i, REFIID iid, void** out) const
++    {
++        if (i>=slots.size()) return DXGI_ERROR_INVALID_CALL;
++        return slots[i].input->QueryInterface(iid,out);
++    }
++    bool Drain()
++    {
++        if (FAILED(queue->Signal(fence.Get(),serial+1)))
++            return fence->GetCompletedValue() == UINT64_MAX;
++        return Wait(++serial);
++    }
++    HRESULT Draw(UINT index)
++    {
++        if (index>=slots.size()) return E_INVALIDARG;
++        auto& s = slots[index];
++        if (!Wait(s.done)) return DXGI_ERROR_WAS_STILL_DRAWING;
++        ID3D12CommandList* cmds[] = {s.list.Get()};
++        queue->ExecuteCommandLists(1,cmds);
++        HRESULT hr = queue->Signal(fence.Get(),serial+1);
++        if (SUCCEEDED(hr)) s.done = ++serial;
++        return hr;
++    }
++#define BNG_TRY(call) do { HRESULT status = (call); if (FAILED(status)) return status; } while (false)
++    HRESULT Init(IDXGISwapChain3* sc, IUnknown* presenter)
++    {
++        DXGI_SWAP_CHAIN_DESC1 desc {};
++        BNG_TRY(sc->GetDesc1(&desc));
++        if (desc.Format != displayFormat || desc.SampleDesc.Count != 1 || !desc.BufferCount ||
++            desc.BufferCount>DXGI_MAX_SWAP_CHAIN_BUFFERS || !presenter) return E_INVALIDARG;
++        BNG_TRY(presenter->QueryInterface(IID_PPV_ARGS(&queue)));
++        if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return E_INVALIDARG;
++        Ref<ID3D12Device> d;
++        BNG_TRY(queue->GetDevice(IID_PPV_ARGS(&d)));
++        if (d->GetNodeCount()!=1) return E_NOTIMPL;
++        UINT support = 0;
++        BNG_TRY(sc->CheckColorSpaceSupport(displaySpace,&support));
++        if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) return DXGI_ERROR_UNSUPPORTED;
++        BNG_TRY(d->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)));
++        BNG_TRY(d->CreateRootSignature(0,beamRS28,sizeof(beamRS28),IID_PPV_ARGS(&root)));
++        D3D12_GRAPHICS_PIPELINE_STATE_DESC p {};
++        p.pRootSignature=root.Get();
++        p.VS={beamVS28,sizeof(beamVS28)};p.PS={beamPS28,sizeof(beamPS28)};
++        p.SampleMask=UINT_MAX;
++        p.SampleDesc.Count=1;
++        p.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
++        p.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
++        p.RasterizerState.DepthClipEnable=TRUE;
++        p.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
++        p.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++        p.NumRenderTargets=1;p.RTVFormats[0]=displayFormat;
++        BNG_TRY(d->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&pipeline)));
++        D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,desc.BufferCount,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
++        BNG_TRY(d->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&rtv)));
++        heap.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++        heap.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++        BNG_TRY(d->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&srv)));
++        auto target=rtv->GetCPUDescriptorHandleForHeapStart();
++        auto src=srv->GetCPUDescriptorHandleForHeapStart();
++        auto table=srv->GetGPUDescriptorHandleForHeapStart();
++        const auto srcStep=d->GetDescriptorHandleIncrementSize(heap.Type);
++        const auto dstStep=d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++        D3D12_HEAP_PROPERTIES props{D3D12_HEAP_TYPE_DEFAULT,D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
++                                     D3D12_MEMORY_POOL_UNKNOWN,1,1};
++        slots.resize(desc.BufferCount);
++        for (UINT i=0;i<desc.BufferCount;++i)
++        {
++            auto& s=slots[i];
++            Ref<ID3D12Resource> output;
++            BNG_TRY(sc->GetBuffer(i,IID_PPV_ARGS(&output)));
++            auto tex=output->GetDesc();
++            if (tex.Format!=displayFormat || !(tex.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
++                return E_INVALIDARG;
++            tex.Format=providerFormat;
++            tex.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++            if (desc.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
++                tex.Flags|=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++            tex.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
++            tex.Alignment=0;
++            BNG_TRY(d->CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&tex,D3D12_RESOURCE_STATE_PRESENT,
++                                              nullptr,IID_PPV_ARGS(&s.input)));
++            d->CreateRenderTargetView(output.Get(),nullptr,target);
++            d->CreateShaderResourceView(s.input.Get(),nullptr,src);
++            BNG_TRY(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&s.alloc)));
++            BNG_TRY(d->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,s.alloc.Get(),pipeline.Get(),IID_PPV_ARGS(&s.list)));
++            D3D12_RESOURCE_BARRIER barriers[2]{};
++            barriers[0].Transition={s.input.Get(),0,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
++            barriers[1].Transition={output.Get(),0,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET};
++            auto list=s.list.Get();
++            list->ResourceBarrier(2,barriers);
++            list->SetGraphicsRootSignature(root.Get());
++            ID3D12DescriptorHeap* heaps[]={srv.Get()};
++            list->SetDescriptorHeaps(1,heaps);
++            list->SetGraphicsRootDescriptorTable(0,table);
++            D3D12_VIEWPORT vp{0,0,float(desc.Width),float(desc.Height),0,1};
++            D3D12_RECT rect{0,0,LONG(desc.Width),LONG(desc.Height)};
++            list->RSSetViewports(1,&vp);list->RSSetScissorRects(1,&rect);
++            list->OMSetRenderTargets(1,&target,FALSE,nullptr);
++            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            list->DrawInstanced(3,1,0,0);
++            for (auto& b : barriers) std::swap(b.Transition.StateBefore,b.Transition.StateAfter);
++            list->ResourceBarrier(2,barriers);
++            BNG_TRY(list->Close());
++            target.ptr+=dstStep;src.ptr+=srcStep;table.ptr+=srcStep;
++        }
++        return sc->SetColorSpace1(displaySpace);
++    }
++#undef BNG_TRY
++};
+diff --git a/FrameGenNGEngine/wrapped/BeamPqShaders.h b/FrameGenNGEngine/wrapped/BeamPqShaders.h
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/wrapped/BeamPqShaders.h
+@@ -0,0 +1,4 @@
++#pragma once
++inline constexpr unsigned char beamVS28[] = {68,88,66,67,75,200,185,206,95,139,130,143,213,11,144,133,115,78,169,105,1,0,0,0,84,6,0,0,6,0,0,0,56,0,0,0,72,0,0,0,132,0,0,0,192,0,0,0,72,1,0,0,100,1,0,0,83,70,73,48,8,0,0,0,0,0,0,0,0,0,0,0,73,83,71,49,52,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,40,0,0,0,0,0,0,0,6,0,0,0,1,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,83,86,95,86,101,114,116,101,120,73,68,0,79,83,71,49,52,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,40,0,0,0,0,0,0,0,1,0,0,0,3,0,0,0,0,0,0,0,15,0,0,0,0,0,0,0,83,86,95,80,111,115,105,116,105,111,110,0,80,83,86,48,128,0,0,0,52,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255,1,0,0,0,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,4,0,0,0,0,86,83,0,1,0,0,0,0,0,0,0,16,0,0,0,0,0,0,0,0,0,0,0,1,0,65,1,1,0,0,0,0,0,0,0,0,0,0,0,1,0,68,3,3,4,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,72,65,83,72,20,0,0,0,0,0,0,0,195,190,159,166,93,175,99,112,173,184,100,54,147,201,97,30,68,88,73,76,232,4,0,0,96,0,1,0,58,1,0,0,68,88,73,76,0,1,0,0,16,0,0,0,208,4,0,0,66,67,192,222,33,12,0,0,49,1,0,0,11,130,32,0,2,0,0,0,19,0,0,0,7,129,35,145,65,200,4,73,6,16,50,57,146,1,132,12,37,5,8,25,30,4,139,98,128,16,69,2,66,146,11,66,132,16,50,20,56,8,24,75,10,50,66,136,72,144,20,32,67,70,136,165,0,25,50,66,228,72,14,144,17,34,196,80,65,81,129,140,225,131,229,138,4,33,70,6,81,24,0,0,6,0,0,0,27,140,224,255,255,255,255,7,64,2,168,13,132,240,255,255,255,255,3,32,1,0,0,0,73,24,0,0,2,0,0,0,19,130,96,66,32,0,0,0,137,32,0,0,16,0,0,0,50,34,8,9,32,100,133,4,19,34,164,132,4,19,34,227,132,161,144,20,18,76,136,140,11,132,132,76,16,52,35,0,37,0,138,57,2,48,152,35,64,138,49,51,67,67,53,3,80,12,152,25,58,194,129,128,28,152,57,130,0,0,0,0,19,20,114,192,135,116,96,135,54,104,135,121,104,3,114,192,135,13,175,80,14,109,208,14,122,80,14,109,0,15,122,48,7,114,160,7,115,32,7,109,144,14,113,160,7,115,32,7,109,144,14,120,160,7,115,32,7,109,144,14,113,96,7,122,48,7,114,208,6,233,48,7,114,160,7,115,32,7,109,144,14,118,64,7,122,96,7,116,208,6,230,16,7,118,160,7,115,32,7,109,96,14,115,32,7,122,48,7,114,208,6,230,96,7,116,160,7,118,64,7,109,224,14,120,160,7,113,96,7,122,48,7,114,160,7,118,64,7,67,158,0,0,0,0,0,0,0,0,0,0,0,134,60,5,16,0,1,0,0,0,0,0,0,0,12,121,16,32,0,4,0,0,0,0,0,0,0,200,2,1,11,0,0,0,50,30,152,20,25,17,76,144,140,9,38,71,198,4,67,154,18,24,1,40,136,98,40,131,242,32,42,133,18,24,1,40,137,50,40,4,218,177,134,128,24,0,0,0,121,24,0,0,69,0,0,0,26,3,76,144,70,2,19,68,143,12,111,236,237,77,12,36,198,5,199,69,166,6,70,198,37,38,6,4,69,102,38,39,71,38,166,70,70,38,101,67,16,76,16,134,97,130,48,16,27,132,129,152,32,12,197,6,97,48,40,216,205,77,16,6,99,195,128,36,196,4,97,121,54,4,203,4,65,0,40,88,77,113,153,178,250,178,42,147,163,43,195,75,34,154,32,16,201,4,129,80,54,4,196,4,129,88,38,8,195,177,65,160,134,13,11,241,64,145,52,13,17,49,85,27,2,139,203,148,213,23,212,219,92,26,93,218,155,219,4,129,96,38,8,68,51,65,32,156,9,194,128,108,16,40,110,195,66,96,153,38,109,195,70,76,221,134,192,219,48,92,31,176,161,104,28,48,0,128,42,108,108,118,109,46,105,100,101,110,116,83,130,160,10,25,158,139,93,153,220,92,218,155,219,148,128,104,66,134,231,98,23,198,102,87,38,55,37,48,234,144,225,185,204,161,133,145,149,201,53,189,145,149,177,77,9,146,58,100,120,46,118,105,101,119,73,100,83,116,97,116,101,83,130,165,14,25,158,75,153,27,157,92,30,212,91,154,27,221,220,148,0,12,0,0,0,0,121,24,0,0,76,0,0,0,51,8,128,28,196,225,28,102,20,1,61,136,67,56,132,195,140,66,128,7,121,120,7,115,152,113,12,230,0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,161,28,102,48,5,61,136,67,56,132,131,27,204,3,61,200,67,61,140,3,61,204,120,140,116,112,7,123,8,7,121,72,135,112,112,7,122,112,3,118,120,135,112,32,135,25,204,17,14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,51,16,196,29,222,33,28,216,33,29,194,97,30,102,48,137,59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,204,240,20,118,96,7,123,104,7,55,104,135,114,104,7,55,128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,135,119,128,135,95,8,135,113,24,135,114,152,135,121,152,129,44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,28,228,161,28,204,161,28,228,161,28,220,97,28,202,33,28,196,129,29,202,97,6,214,144,67,57,200,67,57,152,67,57,200,67,57,184,195,56,148,67,56,136,3,59,148,195,47,188,131,60,252,130,59,212,3,59,176,195,12,196,33,7,124,112,3,122,40,135,118,128,135,25,209,67,14,248,224,6,228,32,14,231,224,6,246,16,14,242,192,14,225,144,15,239,80,15,244,0,0,0,113,32,0,0,10,0,0,0,6,32,188,172,5,76,195,229,59,143,191,56,192,32,54,15,53,249,200,109,155,64,53,92,190,243,248,210,228,68,4,74,77,15,53,249,197,109,3,0,97,32,0,0,32,0,0,0,19,4,65,44,16,0,0,0,9,0,0,0,52,165,80,8,51,0,69,64,84,4,116,99,4,32,8,130,36,24,140,17,128,32,8,226,191,48,2,48,70,0,130,32,136,127,0,0,35,6,9,0,130,96,80,96,72,85,57,199,112,67,112,129,193,116,131,81,4,195,13,67,2,6,211,13,200,17,140,24,36,0,8,130,1,194,57,154,54,13,35,6,9,0,130,96,128,112,142,166,81,193,136,65,2,128,32,24,32,156,163,105,202,49,98,144,0,32,8,6,8,231,104,90,100,32,0,0,0,0,0,0};
++inline constexpr unsigned char beamPS28[] = {68,88,66,67,232,15,87,164,219,242,73,222,18,153,157,254,140,66,205,92,1,0,0,0,32,10,0,0,6,0,0,0,56,0,0,0,72,0,0,0,132,0,0,0,192,0,0,0,100,1,0,0,128,1,0,0,83,70,73,48,8,0,0,0,0,0,0,0,0,0,0,0,73,83,71,49,52,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,40,0,0,0,0,0,0,0,1,0,0,0,3,0,0,0,0,0,0,0,15,3,0,0,0,0,0,0,83,86,95,80,111,115,105,116,105,111,110,0,79,83,71,49,52,0,0,0,1,0,0,0,8,0,0,0,0,0,0,0,40,0,0,0,0,0,0,0,64,0,0,0,3,0,0,0,0,0,0,0,15,0,0,0,0,0,0,0,83,86,95,84,97,114,103,101,116,0,0,0,80,83,86,48,156,0,0,0,52,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255,0,0,0,0,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,1,0,0,0,24,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,4,0,0,0,0,80,83,0,1,0,0,0,0,0,0,0,16,0,0,0,0,0,0,0,0,0,0,0,1,0,68,3,3,4,0,0,0,0,0,0,0,0,0,0,1,0,68,16,3,0,0,0,7,0,0,0,7,0,0,0,0,0,0,0,0,0,0,0,72,65,83,72,20,0,0,0,0,0,0,0,87,52,27,184,231,121,222,87,76,35,123,252,145,168,60,129,68,88,73,76,152,8,0,0,96,0,0,0,38,2,0,0,68,88,73,76,0,1,0,0,16,0,0,0,128,8,0,0,66,67,192,222,33,12,0,0,29,2,0,0,11,130,32,0,2,0,0,0,19,0,0,0,7,129,35,145,65,200,4,73,6,16,50,57,146,1,132,12,37,5,8,25,30,4,139,98,128,20,69,2,66,146,11,66,164,16,50,20,56,8,24,75,10,50,82,136,72,144,20,32,67,70,136,165,0,25,50,66,228,72,14,144,145,34,196,80,65,81,129,140,225,131,229,138,4,41,70,6,81,24,0,0,8,0,0,0,27,140,224,255,255,255,255,7,64,2,168,13,132,240,255,255,255,255,3,32,109,48,134,255,255,255,255,31,0,9,168,0,73,24,0,0,3,0,0,0,19,130,96,66,32,76,8,6,0,0,0,0,137,32,0,0,66,0,0,0,50,34,72,9,32,100,133,4,147,34,164,132,4,147,34,227,132,161,144,20,18,76,138,140,11,132,164,76,16,120,35,0,37,0,20,102,0,230,8,192,96,142,0,41,198,32,132,20,66,166,24,128,16,82,6,161,155,134,203,159,176,135,144,252,149,144,86,98,242,139,219,70,197,24,99,16,42,247,12,151,63,97,15,33,249,33,208,12,11,129,130,85,20,69,24,33,132,16,66,168,21,98,144,49,232,149,97,144,65,177,20,131,140,49,104,206,17,4,197,96,164,16,82,201,14,4,12,35,16,195,76,109,48,14,236,16,14,243,48,15,110,64,11,229,128,15,244,80,15,242,80,14,114,64,10,124,96,15,229,48,14,244,240,14,242,192,7,230,192,14,239,16,14,244,192,6,96,64,7,126,0,6,126,160,7,122,208,14,233,0,15,243,240,11,244,144,15,240,80,14,40,32,51,137,193,56,176,67,56,204,195,60,184,1,45,148,3,62,208,67,61,200,67,57,200,1,41,240,129,61,148,195,56,208,195,59,200,3,31,152,3,59,188,67,56,208,3,27,128,1,29,248,1,24,248,1,18,178,166,157,6,4,0,0,19,20,114,192,135,116,96,135,54,104,135,121,104,3,114,192,135,13,175,80,14,109,208,14,122,80,14,109,0,15,122,48,7,114,160,7,115,32,7,109,144,14,113,160,7,115,32,7,109,144,14,120,160,7,115,32,7,109,144,14,113,96,7,122,48,7,114,208,6,233,48,7,114,160,7,115,32,7,109,144,14,118,64,7,122,96,7,116,208,6,230,16,7,118,160,7,115,32,7,109,96,14,115,32,7,122,48,7,114,208,6,230,96,7,116,160,7,118,64,7,109,224,14,120,160,7,113,96,7,122,48,7,114,160,7,118,64,7,67,158,0,0,0,0,0,0,0,0,0,0,0,134,60,6,16,0,1,0,0,0,0,0,0,0,12,121,16,32,0,4,0,0,0,0,0,0,0,24,242,52,64,0,12,0,0,0,0,0,0,0,48,228,121,128,0,8,0,0,0,0,0,0,0,96,200,19,1,1,16,0,0,0,0,0,0,0,192,144,103,2,2,32,0,0,0,0,0,0,0,128,33,143,5,4,192,0,0,0,0,0,0,0,0,89,32,0,0,0,13,0,0,0,50,30,152,20,25,17,76,144,140,9,38,71,198,4,67,34,37,48,2,80,16,197,80,4,37,81,6,229,65,165,36,202,160,16,70,0,10,132,248,12,0,245,177,12,130,56,14,0,0,0,0,0,121,24,0,0,80,0,0,0,26,3,76,144,70,2,19,68,143,12,111,236,237,77,12,36,198,5,199,69,166,6,70,198,37,38,6,4,69,102,38,39,71,38,166,70,70,38,101,67,16,76,16,8,100,130,64,36,27,132,129,152,32,16,202,6,97,48,40,192,205,77,16,136,101,195,128,36,196,4,129,171,8,76,16,8,102,130,64,52,27,4,194,217,144,16,11,67,16,67,67,60,27,2,104,3,17,1,0,48,65,232,172,13,193,52,65,16,0,10,80,83,92,166,172,190,160,222,230,210,232,210,222,220,38,8,5,52,65,40,162,13,1,49,65,40,164,9,66,49,77,16,8,103,131,208,117,27,22,226,194,50,109,27,54,130,243,54,4,31,147,41,171,47,170,48,185,179,50,186,9,66,65,77,16,136,103,131,208,141,193,134,133,8,3,76,12,52,110,216,8,142,12,54,4,101,176,97,0,3,51,0,54,20,149,117,6,18,80,133,141,205,174,205,37,141,172,204,141,110,74,16,84,33,195,115,177,43,147,155,75,123,115,155,18,16,77,200,240,92,236,194,216,236,202,228,166,4,70,29,50,60,151,57,180,48,178,50,185,166,55,178,50,182,41,65,82,134,12,207,69,174,108,238,173,78,110,172,108,110,74,16,213,33,195,115,177,75,43,187,75,34,155,162,11,163,43,155,18,76,117,200,240,92,202,220,232,228,242,160,222,210,220,232,230,166,4,103,0,0,121,24,0,0,76,0,0,0,51,8,128,28,196,225,28,102,20,1,61,136,67,56,132,195,140,66,128,7,121,120,7,115,152,113,12,230,0,15,237,16,14,244,128,14,51,12,66,30,194,193,29,206,161,28,102,48,5,61,136,67,56,132,131,27,204,3,61,200,67,61,140,3,61,204,120,140,116,112,7,123,8,7,121,72,135,112,112,7,122,112,3,118,120,135,112,32,135,25,204,17,14,236,144,14,225,48,15,110,48,15,227,240,14,240,80,14,51,16,196,29,222,33,28,216,33,29,194,97,30,102,48,137,59,188,131,59,208,67,57,180,3,60,188,131,60,132,3,59,204,240,20,118,96,7,123,104,7,55,104,135,114,104,7,55,128,135,112,144,135,112,96,7,118,40,7,118,248,5,118,120,135,119,128,135,95,8,135,113,24,135,114,152,135,121,152,129,44,238,240,14,238,224,14,245,192,14,236,48,3,98,200,161,28,228,161,28,204,161,28,228,161,28,220,97,28,202,33,28,196,129,29,202,97,6,214,144,67,57,200,67,57,152,67,57,200,67,57,184,195,56,148,67,56,136,3,59,148,195,47,188,131,60,252,130,59,212,3,59,176,195,12,196,33,7,124,112,3,122,40,135,118,128,135,25,209,67,14,248,224,6,228,32,14,231,224,6,246,16,14,242,192,14,225,144,15,239,80,15,244,0,0,0,113,32,0,0,29,0,0,0,6,32,164,172,17,64,195,229,59,143,31,32,13,16,97,126,113,219,118,32,13,151,239,60,190,16,17,192,68,132,64,51,44,132,5,76,195,229,59,143,191,56,192,32,54,15,53,249,197,109,155,64,53,92,190,243,248,210,228,68,4,74,77,15,53,249,197,109,155,129,52,92,190,243,248,19,17,77,8,16,97,126,113,219,54,80,13,151,239,60,254,68,92,19,21,17,165,3,12,126,113,219,86,240,12,151,239,60,62,213,0,17,230,23,183,13,97,32,0,0,166,0,0,0,19,4,65,44,16,0,0,0,36,0,0,0,84,71,0,168,20,65,9,16,41,194,128,146,43,132,50,42,135,82,40,174,82,41,151,25,0,26,99,4,160,218,138,33,56,140,17,244,226,191,243,190,48,70,176,210,172,143,127,99,4,32,8,130,248,55,70,224,199,114,12,250,194,24,129,111,131,98,254,141,17,232,172,41,223,224,48,70,16,206,172,154,251,194,24,1,217,239,108,252,11,99,4,118,63,254,116,24,140,17,128,32,72,191,97,48,70,176,142,120,204,130,193,24,1,8,210,109,14,6,99,4,32,8,174,57,24,140,0,140,17,128,32,200,214,191,48,70,192,182,243,79,122,0,0,0,35,6,9,0,130,96,96,185,129,38,6,108,192,6,222,136,65,2,128,32,24,24,117,160,181,65,27,140,193,52,98,144,0,32,8,6,134,29,108,110,224,6,30,117,2,161,19,8,141,24,52,0,8,130,65,115,7,96,80,196,129,16,92,215,117,141,38,4,192,104,130,16,140,38,12,194,136,129,1,128,32,24,68,121,0,6,195,136,129,1,128,32,24,68,122,16,6,195,136,129,1,128,32,24,68,123,32,6,195,136,129,1,128,32,24,68,124,240,13,35,6,6,0,130,96,16,245,1,24,12,35,6,6,0,130,96,16,249,65,24,12,54,64,242,177,33,146,143,13,146,124,70,12,12,0,4,193,32,18,5,51,24,70,12,12,0,4,193,32,26,133,51,24,70,12,12,0,4,193,32,34,5,52,24,108,184,224,99,3,6,31,27,50,248,140,24,28,0,8,130,193,147,10,112,48,108,35,6,7,0,130,96,240,168,66,28,12,220,136,193,1,128,32,24,60,171,32,7,67,103,201,39,31,75,192,64,62,150,132,129,124,108,12,134,248,24,25,12,241,177,50,24,226,99,201,64,31,75,6,250,88,50,208,103,196,192,0,64,16,12,34,90,184,131,97,196,192,0,64,16,12,162,90,192,131,97,196,192,0,64,16,12,34,91,200,131,193,134,54,144,143,13,110,32,31,27,222,64,62,35,6,6,0,130,96,16,233,130,31,12,35,6,6,0,130,96,16,237,194,31,12,35,6,6,0,130,96,16,241,2,40,12,38,208,129,124,76,168,3,249,88,113,7,242,25,49,64,0,16,4,131,233,23,74,33,15,134,96,196,0,1,64,16,12,38,112,48,133,61,24,2,67,250,64,62,35,6,8,0,130,96,48,137,3,42,252,129,17,140,24,32,0,8,130,193,52,14,169,16,10,70,96,139,41,200,103,196,0,1,64,16,12,166,114,88,5,83,72,130,17,3,4,0,65,48,152,204,129,21,76,33,9,70,12,18,0,4,193,0,89,7,87,32,7,114,208,133,99,196,32,1,64,16,12,144,117,112,5,114,32,7,90,32,70,12,18,0,4,193,0,89,7,87,32,7,114,168,133,96,196,32,1,64,16,12,144,117,112,5,114,32,7,94,48,5,4,0,0,0,0,0,0};
++inline constexpr unsigned char beamRS28[] = {68,88,66,67,55,59,239,14,104,145,187,103,224,248,219,115,185,13,170,201,1,0,0,0,108,0,0,0,1,0,0,0,36,0,0,0,82,84,83,48,64,0,0,0,1,0,0,0,1,0,0,0,24,0,0,0,0,0,0,0,64,0,0,0,0,0,0,0,0,0,0,0,5,0,0,0,36,0,0,0,1,0,0,0,44,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255};
+diff --git a/FrameGenNGEngine/wrapped/wrapped_swapchain.cpp b/FrameGenNGEngine/wrapped/wrapped_swapchain.cpp
+--- a/FrameGenNGEngine/wrapped/wrapped_swapchain.cpp
++++ b/FrameGenNGEngine/wrapped/wrapped_swapchain.cpp
+@@ -1,5 +1,6 @@
+ #include "pch.h"
+ #include "wrapped_swapchain.h"
++#include "BeamPqOutput.h"
+ #include <misc/BeamNGHdrBridge.h>
+ 
+ #include <Util.h>
+@@ -270,7 +271,7 @@
+ #endif
+ #endif
+ 
+-static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
++static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags, bool pqOutput,
+                             const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP)
+ {
+     if (State::Instance().isShuttingDown)
+@@ -315,6 +316,8 @@
+         // Update swapchain info evey frame
+         if (pSwapChain->GetDesc(&State::Instance().currentSwapchainDesc) != S_OK)
+             LOG_WARN("Can't get swapchain desc!");
++        else if (pqOutput)
++            State::Instance().currentSwapchainDesc.BufferDesc.Format = BeamPqOutput::providerFormat;
+     }
+ 
+     ID3D11Device* device = nullptr;
+@@ -714,6 +717,16 @@
+                 State::Instance().currentFGSwapchain = nullptr;
+         }
+ 
++        {
++            std::lock_guard lock(_outputMutex);
++            if (_pqOutput && !_pqOutput->Drain())
++            {
++                LOG_ERROR("HDR28 final fence timed out, retaining pending resources until process exit");
++                (void)_pqOutput.release();
++            }
++            else
++                _pqOutput.reset();
++        }
+         auto refCount = _real->Release();
+ 
+         // Disabled for now, cause issues with some games
+@@ -772,6 +785,117 @@
+ }
+ 
+ //
++// Only the inner presentation chain of DLSS-G / XeFG uses the final pass.
++// Keep the original buffers if DXGI refuses a resize. Never expose a mixture
++// of FP16 and HDR10 resources to the provider.
++template<class Resize>
++HRESULT WrappedIDXGISwapChain4::ResizeProviderOutput(DXGI_FORMAT format, Resize resize)
++{
++    std::lock_guard outputLock(_outputMutex);
++    if (_pqOutput && !_pqOutput->Drain())
++        return DXGI_ERROR_WAS_STILL_DRAWING;
++    if (_pqOutput && format == DXGI_FORMAT_UNKNOWN)
++        format = BeamPqOutput::providerFormat;
++    const auto& state = State::Instance();
++    const bool convert = format == BeamPqOutput::providerFormat && _real3 && _device && _handle &&
++                         !_ownsBeamNgHdrBridgeState && !_uwp && state.currentFGSwapchain &&
++                         state.currentFGSwapchain != this && state.currentWrappedSwapchain == this &&
++                         BeamNGHdrBridge::UsesPqProvider() && BeamNGHdrBridge::IsActive() &&
++                         BeamNGHdrBridge::IsWindowsHdrActive(_real);
++    if (format == BeamPqOutput::providerFormat && !convert && BeamNGHdrBridge::UsesPqProvider())
++        LOG_INFO("HDR28 direct path chain={} wrapped={} outer={} owner={} HDR={}", _id,
++                 state.currentWrappedSwapchain == this, state.currentFGSwapchain != nullptr,
++                 _ownsBeamNgHdrBridgeState, BeamNGHdrBridge::IsActive());
++    if (convert)
++    {
++        auto hr = resize(BeamPqOutput::displayFormat);
++        if (SUCCEEDED(hr))
++        {
++            _pqOutput.reset();
++            auto candidate = std::make_unique<BeamPqOutput>();
++            hr = candidate->Init(_real3, _device);
++            if (SUCCEEDED(hr))
++            {
++                _pqOutput = std::move(candidate);
++                _traceOutput = true;
++                LOG_INFO("HDR28 chain={} RGB10 PQ provider -> FP16 scRGB output", _id);
++                return hr;
++            }
++        }
++        LOG_WARN("HDR28 scRGB unavailable hr={:X}, returning to direct HDR10", (UINT)hr);
++    }
++    const auto hr = resize(format);
++    if (SUCCEEDED(hr))
++        _pqOutput.reset();
++    return hr;
++}
++
++HRESULT WrappedIDXGISwapChain4::PrepareDisplay(bool& converted)
++{
++    std::lock_guard lock(_outputMutex);
++    converted = !!_pqOutput;
++    if (!_pqOutput)
++    {
++        SyncProviderOutputBeforePresent();
++        return S_OK;
++    }
++    const UINT index = _real3->GetCurrentBackBufferIndex();
++    const auto hr = _pqOutput->Draw(index);
++    if (_traceOutput && SUCCEEDED(hr))
++    {
++        LOG_INFO("HDR28 first converted frame chain={} buffer={}", _id, index);
++        _traceOutput = false;
++    }
++    if (FAILED(hr))
++        LOG_ERROR("HDR28 conversion failed hr={:X}", (UINT)hr);
++    return hr;
++}
++
++// The detoured factory creates the inner chain with ownsState=false.
++// It must follow the game-facing chain without changing the global HDR mode.
++void WrappedIDXGISwapChain4::SyncProviderOutputBeforePresent()
++{
++    const auto revision = BeamNGHdrBridge::pqRevision.load(std::memory_order_acquire);
++    if (!revision || revision == _lastPqRevision.load(std::memory_order_relaxed) ||
++        !_real3 || !_handle || BeamNGHdrBridge::pqWindow.load(std::memory_order_acquire) != _handle ||
++        State::Instance().isShuttingDown || !BeamNGHdrBridge::IsActive() || !BeamNGHdrBridge::UsesPqProvider())
++        return;
++
++    // Present and Present1 hold the same local mutex. Retry transient failures
++    // during the first three frames only, never on every frame of a session.
++    if (_attemptedPqRevision != revision)
++    {
++        _attemptedPqRevision = revision;
++        _pqAttempts = 0;
++    }
++    if (++_pqAttempts >= 3)
++        _lastPqRevision.store(revision, std::memory_order_relaxed);
++    DXGI_SWAP_CHAIN_DESC desc {};
++    if (FAILED(_real->GetDesc(&desc)) || !BeamNGHdrBridge::IsPqTarget(desc, _handle) ||
++        !BeamNGHdrBridge::IsWindowsHdrActive(_real))
++    {
++        LOG_WARN("HDR27 output mismatch chain={} format={} windowMatch={}", _id,
++                 (UINT)desc.BufferDesc.Format, desc.OutputWindow == _handle);
++        return;
++    }
++    constexpr auto pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
++    UINT flags = 0;
++    const auto check = _real3->CheckColorSpaceSupport(pq, &flags);
++    if (FAILED(check) || !(flags & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
++    {
++        LOG_WARN("HDR27 output lacks PQ support hr={:X} flags={}", (UINT)check, flags);
++        return;
++    }
++    const HRESULT hr = _real3->SetColorSpace1(pq);
++    if (SUCCEEDED(hr))
++    {
++        _lastPqRevision.store(revision, std::memory_order_relaxed);
++        _pqAttempts = 0;
++    }
++    LOG_INFO("HDR27 output before Present: chain={} revision={} RGB10 {}x{} PQ hr={:X}",
++             _id, revision, desc.BufferDesc.Width, desc.BufferDesc.Height, (UINT)hr);
++}
++
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UINT Flags)
+ {
+     if (_real == nullptr)
+@@ -785,7 +909,11 @@
+ 
+     if ((Flags & DXGI_PRESENT_TEST) == 0)
+     {
+-        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp);
++        bool converted = false;
++        result = PrepareDisplay(converted);
++        if (FAILED(result))
++            return result;
++        result = LocalPresent(_real, SyncInterval, Flags, converted, nullptr, _device, _handle, _uwp);
+ 
+         // When Reflex can't be used to limit, sleep in present
+         // DXVK's DXGI presents through Vulkan where the limiter already sleeps
+@@ -803,6 +931,9 @@
+ 
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::GetBuffer(UINT Buffer, REFIID riid, void** ppSurface)
+ {
++    std::lock_guard outputLock(_outputMutex);
++    if (_pqOutput)
++        return _pqOutput->Buffer(Buffer, riid, ppSurface);
+     auto result = _real->GetBuffer(Buffer, riid, ppSurface);
+     return result;
+ }
+@@ -866,7 +997,13 @@
+     return _real->GetFullscreenState(pFullscreen, ppTarget);
+ }
+ 
+-HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::GetDesc(DXGI_SWAP_CHAIN_DESC* pDesc) { return _real->GetDesc(pDesc); }
++HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::GetDesc(DXGI_SWAP_CHAIN_DESC* pDesc) {
++    std::lock_guard outputLock(_outputMutex);
++    auto hr = _real->GetDesc(pDesc);
++    if (SUCCEEDED(hr) && _pqOutput)
++        pDesc->BufferDesc.Format = BeamPqOutput::providerFormat;
++    return hr;
++}
+ 
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::ResizeBuffers(UINT BufferCount, UINT Width, UINT Height,
+                                                                 DXGI_FORMAT NewFormat, UINT SwapChainFlags)
+@@ -998,16 +1135,20 @@
+         ScopedSkipHeapCapture skipHeapCapture {};
+ 
+         _lastFlags = SwapChainFlags;
+-        result = _real->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
++        result = ResizeProviderOutput(NewFormat, [&](DXGI_FORMAT physical) {
++            return _real->ResizeBuffers(BufferCount, Width, Height, physical, SwapChainFlags);
++        });
+     }
+     else
+     {
+         _lastFlags = SwapChainFlags;
+-        result = _real->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
++        result = ResizeProviderOutput(NewFormat, [&](DXGI_FORMAT physical) {
++            return _real->ResizeBuffers(BufferCount, Width, Height, physical, SwapChainFlags);
++        });
+     }
+ 
+     // Game recreates its views before the next present, resource tracking filters them by swapchain size
+-    if (result == S_OK && _real->GetDesc(&State::Instance().currentSwapchainDesc) != S_OK)
++    if (result == S_OK && GetDesc(&State::Instance().currentSwapchainDesc) != S_OK)
+         LOG_WARN("Can't get swapchain desc!");
+ 
+     if (result == DXGI_ERROR_DEVICE_REMOVED && State::Instance().currentD3D12Device != nullptr)
+@@ -1028,6 +1169,7 @@
+ 
+     if (SUCCEEDED(result))
+     {
++        _lastPqRevision.store(0, std::memory_order_relaxed);
+         _beamNgHdr10BridgeActive = requestedHdrBridgeMode;
+ 
+         const bool bridgeModeChanged = requestedHdrBridgeMode != previousHdrBridgeMode;
+@@ -1064,7 +1206,7 @@
+     {
+         IUnknown* buffer;
+ 
+-        if (_real->GetBuffer(i, IID_PPV_ARGS(&buffer)) == S_OK)
++        if (GetBuffer(i, IID_PPV_ARGS(&buffer)) == S_OK)
+         {
+             State::Instance().scBuffers.push_back(buffer);
+             buffer->Release();
+@@ -1107,7 +1249,11 @@
+ //
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::GetDesc1(DXGI_SWAP_CHAIN_DESC1* pDesc)
+ {
+-    return _real1->GetDesc1(pDesc);
++    std::lock_guard outputLock(_outputMutex);
++    auto hr = _real1->GetDesc1(pDesc);
++    if (SUCCEEDED(hr) && _pqOutput)
++        pDesc->Format = BeamPqOutput::providerFormat;
++    return hr;
+ }
+ 
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pDesc)
+@@ -1136,7 +1282,11 @@
+ 
+     if ((Flags & DXGI_PRESENT_TEST) == 0)
+     {
+-        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp);
++        bool converted = false;
++        result = PrepareDisplay(converted);
++        if (FAILED(result))
++            return result;
++        result = LocalPresent(_real1, SyncInterval, Flags, converted, pPresentParameters, _device, _handle, _uwp);
+ 
+         // When Reflex can't be used to limit, sleep in present
+         // DXVK's DXGI presents through Vulkan where the limiter already sleeps
+@@ -1228,11 +1378,15 @@
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE ColorSpace,
+                                                                          UINT* pColorSpaceSupport)
+ {
++    std::lock_guard outputLock(_outputMutex);
++    if (_pqOutput && ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
++        ColorSpace = BeamPqOutput::displaySpace;
+     return _real3->CheckColorSpaceSupport(ColorSpace, pColorSpaceSupport);
+ }
+ 
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace)
+ {
++    std::lock_guard outputLock(_outputMutex);
+     const bool requestedHdrBridgeMode = _ownsBeamNgHdrBridgeState
+                                             ? BeamNGHdrBridge::ResolveForColorSpace(
+                                                   ColorSpace, _beamNgHdr10BridgeActive,
+@@ -1241,13 +1395,21 @@
+     if (_ownsBeamNgHdrBridgeState)
+         ColorSpace = BeamNGHdrBridge::TranslateColorSpace(ColorSpace, requestedHdrBridgeMode);
+ 
+-    auto result = _real3->SetColorSpace1(ColorSpace);
++    // The provider works in PQ. Only the physical flip surface is linear.
++    auto result = _real3->SetColorSpace1(_pqOutput ? BeamPqOutput::displaySpace : ColorSpace);
+ 
+     if (SUCCEEDED(result))
+     {
+         _beamNgHdr10BridgeActive = requestedHdrBridgeMode;
+         if (_ownsBeamNgHdrBridgeState)
+             BeamNGHdrBridge::Publish(requestedHdrBridgeMode);
++        // The provider may reset its inner chain independently after startup.
++        // A genuine game SDR request disarms the bridge before Present.
++        if (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 &&
++            !_ownsBeamNgHdrBridgeState && BeamNGHdrBridge::IsActive() &&
++            BeamNGHdrBridge::UsesPqProvider() && _handle &&
++            BeamNGHdrBridge::pqWindow.load(std::memory_order_acquire) == _handle)
++            _lastPqRevision.store(0, std::memory_order_relaxed);
+         UpdateOutputColorSpace(ColorSpace);
+ 
+         CheckForHdrOutput();
+@@ -1289,7 +1451,7 @@
+     }
+ #endif
+ 
+-    if (*ppPresentQueue != nullptr)
++    if (ppPresentQueue && *ppPresentQueue != nullptr)
+     {
+         auto state = &State::Instance();
+         state->currentCommandQueue = (ID3D12CommandQueue*) *ppPresentQueue;
+@@ -1340,7 +1502,7 @@
+     const bool isUsingOptiFgFeature =
+         State::Instance().activeFgOutput == FGOutput::FSRFG || State::Instance().activeFgOutput == FGOutput::XeFG;
+ 
+-    if (isUsingOptiFgFeature && State::Instance().currentFG != nullptr)
++    if (isUsingOptiFgFeature && State::Instance().currentFG != nullptr && !BeamNGHdrBridge::UsesPqProvider())
+     {
+         IDXGISwapChain* skSC = nullptr;
+         if (_real->QueryInterface(IID_IUnwrappedDXGISwapChain, (void**) &skSC) == S_OK && skSC != nullptr)
+@@ -1421,18 +1583,22 @@
+         ScopedSkipHeapCapture skipHeapCapture {};
+ 
+         _lastFlags = SwapChainFlags;
+-        result = _real3->ResizeBuffers1(BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask,
++        result = ResizeProviderOutput(Format, [&](DXGI_FORMAT physical) {
++            return _real3->ResizeBuffers1(BufferCount, Width, Height, physical, SwapChainFlags, pCreationNodeMask,
+                                         ppPresentQueue);
++        });
+     }
+     else
+     {
+         _lastFlags = SwapChainFlags;
+-        result = _real3->ResizeBuffers1(BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask,
++        result = ResizeProviderOutput(Format, [&](DXGI_FORMAT physical) {
++            return _real3->ResizeBuffers1(BufferCount, Width, Height, physical, SwapChainFlags, pCreationNodeMask,
+                                         ppPresentQueue);
++        });
+     }
+ 
+     // Game recreates its views before the next present, resource tracking filters them by swapchain size
+-    if (result == S_OK && _real->GetDesc(&State::Instance().currentSwapchainDesc) != S_OK)
++    if (result == S_OK && GetDesc(&State::Instance().currentSwapchainDesc) != S_OK)
+         LOG_WARN("Can't get swapchain desc!");
+ 
+     if (result == DXGI_ERROR_DEVICE_REMOVED && State::Instance().currentD3D12Device != nullptr)
+@@ -1453,6 +1619,7 @@
+ 
+     if (SUCCEEDED(result))
+     {
++        _lastPqRevision.store(0, std::memory_order_relaxed);
+         _beamNgHdr10BridgeActive = requestedHdrBridgeMode;
+ 
+         const bool bridgeModeChanged = requestedHdrBridgeMode != previousHdrBridgeMode;
+@@ -1489,7 +1656,7 @@
+     {
+         IUnknown* buffer;
+ 
+-        if (_real->GetBuffer(i, IID_PPV_ARGS(&buffer)) == S_OK)
++        if (GetBuffer(i, IID_PPV_ARGS(&buffer)) == S_OK)
+         {
+             State::Instance().scBuffers.push_back(buffer);
+             buffer->Release();
+@@ -1514,5 +1681,8 @@
+ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size,
+                                                                  void* pMetaData)
+ {
++    std::lock_guard outputLock(_outputMutex);
++    if (_pqOutput && Type == DXGI_HDR_METADATA_TYPE_HDR10)
++        return S_OK;
+     return _real4->SetHDRMetaData(Type, Size, pMetaData);
+ }
+diff --git a/FrameGenNGEngine/wrapped/wrapped_swapchain.h b/FrameGenNGEngine/wrapped/wrapped_swapchain.h
+--- a/FrameGenNGEngine/wrapped/wrapped_swapchain.h
++++ b/FrameGenNGEngine/wrapped/wrapped_swapchain.h
+@@ -10,6 +10,8 @@
+ using Microsoft::WRL::ComPtr;
+ 
+ #define USE_LOCAL_MUTEX
++#include <mutex>
++class BeamPqOutput;
+ 
+ class DECLSPEC_UUID("3af622a3-82d0-49cd-994f-cce05122c222") WrappedIDXGISwapChain4 final : public IDXGISwapChain4
+ {
+@@ -93,6 +95,15 @@
+     UINT _lastFlags = 0;
+     bool _beamNgHdr10BridgeActive = false;
+     bool _ownsBeamNgHdrBridgeState = false;
++    std::atomic_uint64_t _lastPqRevision { 0 };
++    uint64_t _attemptedPqRevision = 0;
++    unsigned _pqAttempts = 0;
++    void SyncProviderOutputBeforePresent();
++    std::unique_ptr<BeamPqOutput> _pqOutput;
++    template<class Resize> HRESULT ResizeProviderOutput(DXGI_FORMAT format, Resize resize);
++    std::recursive_mutex _outputMutex;
++    bool _traceOutput = true;
++    HRESULT PrepareDisplay(bool& converted);
+ 
+     IUnknown* _device = nullptr;
+ 
+diff --git a/FrameGenNGEngine/wrapped/pq28.hlsl b/FrameGenNGEngine/wrapped/pq28.hlsl
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/wrapped/pq28.hlsl
+@@ -0,0 +1,18 @@
++Texture2D<float4> encoded : register(t0);
++float4 VS(uint id : SV_VertexID) : SV_Position
++{
++    return float4(id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0, 1);
++}
++// ST.2084 EOTF. scRGB 1.0 corresponds to 80 cd/m2.
++float4 PS(float4 pos : SV_Position) : SV_Target
++{
++    float3 pq = encoded.Load(int3(int2(pos.xy),0)).rgb;
++    float3 p = pow(saturate(pq), 32.0 / 2523.0);
++    float3 linear2020 = 125.0 * pow(max(p - 3424.0/4096.0, 0.0) /
++                                (2413.0/128.0 - (2392.0/128.0) * p), 16384.0 / 2610.0);
++    const float3x3 to709 = float3x3(
++        1.660491, -0.587641, -0.072850,
++       -0.124550,  1.132900, -0.008349,
++       -0.018151, -0.100579,  1.118730);
++    return float4(mul(to709, linear2020), 1.0);
++}
+diff --git a/FrameGenNGEngine/wrapped/rs28.hlsl b/FrameGenNGEngine/wrapped/rs28.hlsl
+new file mode 100644
+--- /dev/null
++++ b/FrameGenNGEngine/wrapped/rs28.hlsl
+@@ -0,0 +1 @@
++#define RS "DescriptorTable(SRV(t0, numDescriptors=1),visibility=SHADER_VISIBILITY_PIXEL)"

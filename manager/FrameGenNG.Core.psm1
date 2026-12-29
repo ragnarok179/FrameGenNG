@@ -748,7 +748,8 @@ function Restore-TrackedTarget {
         $currentHash = Get-PathSha256 -Path $destination
         $installedHash = [string]$Target.installedSha256
         $changedOutsideFrameGenNG = -not [string]::IsNullOrWhiteSpace($installedHash) -and
-            $currentHash -ne $installedHash
+            $currentHash -ne $installedHash -and
+            -not (Test-NativeHdrEncoder -Destination $destination -InstalledHash $installedHash)
         if ($changedOutsideFrameGenNG -and -not [string]::IsNullOrWhiteSpace($RecoveryRoot)) {
             New-Item -ItemType Directory -Path $RecoveryRoot -Force | Out-Null
             $recoveryPath = Resolve-TrackedBackupPath -Root $RecoveryRoot -BackupName ([string]$Target.backupName)
@@ -776,6 +777,26 @@ function Restore-TrackedTarget {
     }
 }
 
+# FSR can switch this managed shader to native scRGB between launches.
+# Reverse only our marker, then require a byte-for-byte match to the installed encoder.
+function Test-NativeHdrEncoder {
+    param([string]$Destination, [string]$InstalledHash)
+    if (-not $Destination.EndsWith('\shaders\common\postFx\hdr\hdrEncode.h.hlsl', [StringComparison]::OrdinalIgnoreCase) -or
+        -not $InstalledHash -or -not [IO.File]::Exists($Destination)) { return $false }
+    $item = Get-Item -LiteralPath $Destination
+    if ($item.Length -gt 65536 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    $marker = '#if 1 // FrameGenNG native scRGB'
+    $bytes = [IO.File]::ReadAllBytes($Destination)
+    $text = [Text.Encoding]::UTF8.GetString($bytes)
+    if (-not $text.Contains($marker)) { return $false }
+    $restored = $text.Replace($marker, '#if defined(BNG_VULKAN) || defined(__spirv__)')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($restored))).Replace('-', '')
+        return $hash -eq $InstalledHash
+    } finally { $sha.Dispose() }
+}
+
 function Test-TrackedTargetOwnedByFrameGenNG {
     param(
         [Parameter(Mandatory)]$Target,
@@ -784,7 +805,8 @@ function Test-TrackedTargetOwnedByFrameGenNG {
 
     $currentHash = Get-PathSha256 -Path $Destination
     if (-not [string]::IsNullOrWhiteSpace([string]$Target.installedSha256) -and
-        $currentHash -eq [string]$Target.installedSha256) {
+        ($currentHash -eq [string]$Target.installedSha256 -or
+         (Test-NativeHdrEncoder -Destination $Destination -InstalledHash $Target.installedSha256))) {
         return $true
     }
 
@@ -871,6 +893,13 @@ function Get-GraphicsLayoutPatch {
             condition_visible = 'FrameGenNGSupportedUpscalerSelected'; condition_enabled = ''; itemType = 'heading'
             component = 'OptionsHeading'; icon = '_empty'; variant = 'h4'; search = @('label')
         },
+        [pscustomobject][ordered]@{
+            version = '0.40'; label = 'ui.options.graphics.restartRequired'; tooltip = ''; setting = ''
+            interactive = $false; condition_always_off = $false; condition_not_shipping = $false
+            condition_simplemenu = ''; condition_visible = 'FrameGenNGRestartRequired'; condition_enabled = ''
+            itemType = 'text'; component = 'OptionsText'; variant = 'warning'
+            separateLabel = $true; innerCaption = $false; optionsSource = ''; options = @(); search = @('label')
+        },
         (New-FrameGenNGToggleItem -Label $text.Enabled -Tooltip $text.EnabledTooltip `
             -VisibleCondition 'FrameGenNGMultiFrameUpscalerSelected'),
         (New-FrameGenNGToggleItem -Label "$($text.Enabled) (x2)" -Tooltip $text.EnabledTooltip `
@@ -915,6 +944,7 @@ function Get-ConditionsPatch {
     $conditions = Get-Content -LiteralPath $SourcePath -Raw
     $requiredConditions = @(
         'FrameGenNGSupportedUpscalerSelected',
+        'FrameGenNGRestartRequired',
         'FrameGenNGMultiFrameUpscalerSelected',
         'FrameGenNGFixedMultiplierUpscalerSelected'
     )
@@ -926,32 +956,45 @@ function Get-ConditionsPatch {
         )
     }
 
-    $anchor = '(?ms)(    GraphicAntialiasEnabled\(values\) \{\r?\n      return values\.GraphicAntialiasType !== "off"\r?\n    \},)'
-    if ($conditions -notmatch $anchor) { throw 'Unable to find the upscaling condition insertion point.' }
-    $supportsDlssFrameGeneration = if ($Profile -eq 'Universal') { 'false' } else { 'true' }
-    $addition = @"
-`$1
+    $initial = '  const setInitialValues = values => initialValues = values'
+    if (!$conditions.Contains($initial) -or $conditions.Contains('FrameGenNGSupportedUpscalerSelected(')) {
+        throw 'Unexpected options runtime. Restore the original BeamNG conditions before installing.'
+    }
+    $supportsDlss = if ($Profile -eq 'Universal') { 'false' } else { 'true' }
+    $startup = @"
+  const setInitialValues = values => {
+    // BeamNG calls this again when the menu reopens. Keep the first mode.
+    if (!frameGenNGStartupUpscaler && values?.GraphicAntialiasType)
+      frameGenNGStartupUpscaler = values.GraphicAntialiasType
+    return initialValues = values
+  }
+  const frameGenNGSupported = values => {
+    const mode = values.GraphicAntialiasType
+    if (mode === "fsr3" || mode === "fsr4") return true
+    if (String(SysInfo.videoAdapter.value || "").toLowerCase() === "vulkan") return false
+    return mode === "xess" || ($supportsDlss && mode === "dlss")
+  }
+  const frameGenNGReady = values =>
+    frameGenNGSupported(values) && values.GraphicAntialiasType === frameGenNGStartupUpscaler
+"@
+    $conditions = "let frameGenNGStartupUpscaler`n`n" + $conditions.Replace($initial, $startup)
+    $anchor = '    GraphicAntialiasEnabled(values) {'
+    if (!$conditions.Contains($anchor)) { throw 'Unable to find the upscaling condition insertion point.' }
+    $addition = @'
     FrameGenNGSupportedUpscalerSelected(values) {
-      const isVulkan = String(SysInfo.videoAdapter.value || "").toLowerCase() === "vulkan"
-      const supportsDlssFrameGeneration = $supportsDlssFrameGeneration
-      const supportedUpscalers = isVulkan
-        ? []
-        : ["xess", ...(supportsDlssFrameGeneration ? ["dlss"] : [])]
-      return supportedUpscalers.includes(values.GraphicAntialiasType)
+      return frameGenNGSupported(values)
+    },
+    FrameGenNGRestartRequired(values) {
+      return !!frameGenNGStartupUpscaler && frameGenNGSupported(values) && !frameGenNGReady(values)
     },
     FrameGenNGMultiFrameUpscalerSelected(values) {
-      const isVulkan = String(SysInfo.videoAdapter.value || "").toLowerCase() === "vulkan"
-      return $supportsDlssFrameGeneration && !isVulkan && values.GraphicAntialiasType === "dlss"
+      return frameGenNGReady(values) && values.GraphicAntialiasType === "dlss"
     },
     FrameGenNGFixedMultiplierUpscalerSelected(values) {
-      const isVulkan = String(SysInfo.videoAdapter.value || "").toLowerCase() === "vulkan"
-      const supportedUpscalers = isVulkan
-        ? []
-        : ["xess"]
-      return supportedUpscalers.includes(values.GraphicAntialiasType)
+      return frameGenNGReady(values) && values.GraphicAntialiasType !== "dlss"
     },
-"@
-    return [regex]::Replace($conditions, $anchor, $addition, 1)
+'@
+    return $conditions.Replace($anchor, $addition + "`n" + $anchor)
 }
 
 function Get-HdrEncoderPatch {
@@ -1407,6 +1450,8 @@ function Get-FrameGenNGStatus {
             $null -ne $target.installedFiles
         $matchesInstalled = if (-not $exists) {
             $false
+        } elseif (Test-NativeHdrEncoder -Destination $destination -InstalledHash $target.installedSha256) {
+            $true
         } elseif ($isRuntimeConfig -and (Test-Path -LiteralPath $runtimeConfigReference -PathType Leaf)) {
             Test-IniSemanticMatch -Path $destination -ReferencePath $runtimeConfigReference
         } elseif ([bool]$target.isDirectory -and $hasInstalledFileRecords) {

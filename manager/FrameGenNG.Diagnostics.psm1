@@ -10,6 +10,37 @@ $script:DiagnosticTransactionLogLimit = 5
 $script:DiagnosticCrashDumpLimit = 5
 $script:DiagnosticTextTailLines = 12000
 
+function Test-CurrentFsrCapture {
+    param([System.IO.FileInfo]$Capture, [string]$UserRoot)
+    if ($null -eq $Capture -or $Capture.Length -le 0 -or $Capture.Length -gt 193MB) { return $false }
+    try {
+        $header = Get-Content -LiteralPath (Join-Path $UserRoot 'beamng.log') -TotalCount 1 -ErrorAction Stop
+        if ($header -notmatch 'Log started .* - (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2})(\d{2})') { return $false }
+        $started = [DateTimeOffset]::ParseExact(
+            ($Matches[1] + ':' + $Matches[2]), 'yyyy-MM-dd HH:mm:ss zzz',
+            [Globalization.CultureInfo]::InvariantCulture)
+        return $Capture.LastWriteTimeUtc -ge $started.UtcDateTime
+    } catch { return $false }
+}
+
+function Copy-CurrentFsrCaptures {
+    param([string]$GameRoot, [string]$UserRoot, [string]$Destination)
+    $logRoot = Join-Path $GameRoot 'Bin64\FrameGenNG\logs'
+    $slots = 'fsr-capture.bin', 'fsr-capture-2.bin', 'fsr-capture-3.bin', 'fsr-capture-4.bin'
+    $captures = foreach ($name in $slots) {
+        $capture = Get-Item -LiteralPath (Join-Path $logRoot $name) -ErrorAction SilentlyContinue
+        if ($capture -is [System.IO.FileInfo] -and
+            -not ($capture.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and
+            (Test-CurrentFsrCapture -Capture $capture -UserRoot $UserRoot)) { $capture }
+    }
+    # Keep the latest capture under the original name for existing readers.
+    $index = 0
+    foreach ($capture in @($captures | Sort-Object LastWriteTimeUtc -Descending)) {
+        Copy-Item -LiteralPath $capture.FullName -Destination (Join-Path $Destination $slots[$index])
+        $index++
+    }
+}
+
 function Get-FrameGenNGDiagnosticRoot {
     param([Parameter(Mandatory)][string]$UserRoot)
     return Join-Path $UserRoot 'FrameGenNG\diagnostics'
@@ -73,6 +104,11 @@ function Set-FrameGenNGNativeDiagnosticLogging {
         LogToFile = if ($Enabled) { 'true' } else { 'false' }
         LogLevel = if ($Enabled) { '1' } else { '2' }
     }
+    if ($Enabled) {
+        # A second renderer instance must not truncate the game's startup log.
+        $settings['SingleFile'] = 'false'
+        $settings['LogFileName'] = 'FrameGenNG-Renderer.log'
+    }
     foreach ($setting in $settings.GetEnumerator()) {
         $settingIndex = -1
         for ($index = $logSectionIndex + 1; $index -lt $nextSectionIndex; $index++) {
@@ -90,6 +126,24 @@ function Set-FrameGenNGNativeDiagnosticLogging {
     }
     [System.IO.File]::WriteAllLines($configPath, $lines, [System.Text.UTF8Encoding]::new($false))
     return $true
+}
+
+function Remove-ExpiredDiagnosticFiles {
+    param([string]$CurrentPath, [string]$Filter, [int]$Limit)
+
+    # A previous export may still be open. Retry it during the next rotation.
+    $directory = Split-Path -LiteralPath $CurrentPath
+    $expired = Get-ChildItem -LiteralPath $directory -Filter $Filter -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -ne $CurrentPath } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -Skip ($Limit - 1)
+    foreach ($file in $expired) {
+        try {
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+        } catch {
+            Write-Verbose "Deferred cleanup of $($file.Name): $($_.Exception.Message)"
+        }
+    }
 }
 
 function Write-FrameGenNGDiagnosticLog {
@@ -111,9 +165,7 @@ function Write-FrameGenNGDiagnosticLog {
     }
     $line = "{0} [{1}] {2}`r`n" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $Level.ToUpperInvariant(), $Message
     [System.IO.File]::AppendAllText($path, $line, [System.Text.UTF8Encoding]::new($false))
-    foreach ($old in @(Get-ChildItem -LiteralPath $logsRoot -Filter 'manager-*.log' -File -Force | Sort-Object LastWriteTime -Descending | Select-Object -Skip $script:DiagnosticLogLimit)) {
-        Remove-Item -LiteralPath $old.FullName -Force
-    }
+    Remove-ExpiredDiagnosticFiles -CurrentPath $path -Filter 'manager-*.log' -Limit $script:DiagnosticLogLimit
     return $path
 }
 
@@ -141,17 +193,26 @@ function Get-FrameGenNGDiagnosticSummary {
 }
 
 function Copy-DiagnosticTextTail {
-    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination, [int]$Lines = $script:DiagnosticTextTailLines)
+    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination, [int]$Lines = $script:DiagnosticTextTailLines, [int]$HeadLines = 0)
     if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { return $false }
 
+    $head = [System.Collections.Generic.List[string]]::new()
     $tail = [System.Collections.Generic.Queue[string]]::new()
+    $omitted = 0
     $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
     $stream = [System.IO.FileStream]::new($Source, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
     try {
         $reader = [System.IO.StreamReader]::new($stream, [System.Text.Encoding]::UTF8, $true)
         try {
             while (-not $reader.EndOfStream) {
-                if ($tail.Count -ge $Lines) { $null = $tail.Dequeue() }
+                if ($head.Count -lt $HeadLines) {
+                    $head.Add($reader.ReadLine())
+                    continue
+                }
+                if ($tail.Count -ge $Lines) {
+                    $null = $tail.Dequeue()
+                    $omitted++
+                }
                 $tail.Enqueue($reader.ReadLine())
             }
         } finally {
@@ -161,7 +222,9 @@ function Copy-DiagnosticTextTail {
         $stream.Dispose()
     }
 
-    [System.IO.File]::WriteAllLines($Destination, $tail.ToArray(), [System.Text.UTF8Encoding]::new($false))
+    if ($HeadLines -gt 0 -and $omitted -gt 0) { $head.Add("--- $omitted lines omitted ---") }
+    $head.AddRange($tail)
+    [System.IO.File]::WriteAllLines($Destination, $head.ToArray(), [System.Text.UTF8Encoding]::new($false))
     return $true
 }
 
@@ -197,7 +260,7 @@ function Get-FrameGenNGNativeDiagnosticLogs {
         }
     }
 
-    return @($files | Sort-Object LastWriteTime -Descending | Select-Object -First $script:DiagnosticNativeLogLimit)
+    return @($files | Where-Object { $_.Length -gt 0 } | Sort-Object LastWriteTime -Descending | Select-Object -First $script:DiagnosticNativeLogLimit)
 }
 
 function Get-FrameGenNGCrashDumpMetadata {
@@ -334,14 +397,11 @@ function Export-FrameGenNGDiagnosticBundle {
         $nativeLogsRoot = Join-Path $stageRoot 'native-logs'
         New-Item -ItemType Directory -Path $nativeLogsRoot -Force | Out-Null
         foreach ($file in @(Get-FrameGenNGNativeDiagnosticLogs -GameRoot $GameRoot)) {
-            Copy-DiagnosticTextTail -Source $file.FullName -Destination (Join-Path $nativeLogsRoot $file.Name) | Out-Null
+            $headLines = if ($file.Extension -ieq '.log') { 2000 } else { 0 }
+            Copy-DiagnosticTextTail -Source $file.FullName -Destination (Join-Path $nativeLogsRoot $file.Name) -HeadLines $headLines | Out-Null
         }
         if ($report.advancedDiagnostics) {
-            $capturePath = Join-Path $GameRoot 'Bin64\FrameGenNG\logs\fsr-capture.bin'
-            $capture = Get-Item -LiteralPath $capturePath -ErrorAction SilentlyContinue
-            if ($null -ne $capture -and $capture.Length -gt 0 -and $capture.Length -le 193MB) {
-                Copy-Item -LiteralPath $capture.FullName -Destination $nativeLogsRoot
-            }
+            Copy-CurrentFsrCaptures -GameRoot $GameRoot -UserRoot $UserRoot -Destination $nativeLogsRoot
         }
         $managerLogsRoot = Join-Path $diagnosticRoot 'manager-logs'
         if (Test-Path -LiteralPath $managerLogsRoot -PathType Container) {
@@ -360,12 +420,18 @@ function Export-FrameGenNGDiagnosticBundle {
 
         $zipPath = Join-Path $exportsRoot ("FrameGenNG-Diagnostics-{0}-{1}.zip" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), [Guid]::NewGuid().ToString('N').Substring(0, 6))
         Compress-Archive -Path (Join-Path $stageRoot '*') -DestinationPath $zipPath -CompressionLevel Optimal
-        foreach ($old in @(Get-ChildItem -LiteralPath $exportsRoot -Filter 'FrameGenNG-Diagnostics-*.zip' -File -Force | Sort-Object LastWriteTime -Descending | Select-Object -Skip $script:DiagnosticExportLimit)) {
-            Remove-Item -LiteralPath $old.FullName -Force
+        $archive = Get-Item -LiteralPath $zipPath -ErrorAction Stop
+        if ($archive.Length -eq 0) { throw 'The diagnostic archive is empty.' }
+        Remove-ExpiredDiagnosticFiles -CurrentPath $archive.FullName -Filter 'FrameGenNG-Diagnostics-*.zip' -Limit $script:DiagnosticExportLimit
+        $rendererLogs = Get-ChildItem -LiteralPath (Join-Path $GameRoot 'Bin64') -Filter 'FrameGenNG-Renderer_*.log' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^FrameGenNG-Renderer_[0-9]+\.log$' } |
+            Sort-Object LastWriteTimeUtc -Descending
+        foreach ($expiredLog in ($rendererLogs | Select-Object -Skip $script:DiagnosticNativeLogLimit)) {
+            Remove-Item -LiteralPath $expiredLog.FullName -ErrorAction SilentlyContinue
         }
-        return [pscustomobject][ordered]@{ path = $zipPath; sizeBytes = [long](Get-Item -LiteralPath $zipPath).Length }
+        return [pscustomobject][ordered]@{ path = $archive.FullName; sizeBytes = $archive.Length }
     } finally {
-        if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force }
+        Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
