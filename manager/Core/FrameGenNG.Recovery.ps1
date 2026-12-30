@@ -17,6 +17,8 @@ function Get-FrameGenNGSettingsSnapshot {
         path = $path
         enabledExists = $enabledExists
         enabled = if ($enabledExists) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsEnabledKey) } else { $false }
+        uiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsUiMaskKey) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsUiMaskKey) } else { $true }
+        dlssUiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey) } else { $false }
         multiplierExists = $multiplierExists
         multiplier = if ($multiplierExists) { [int](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsMultiplierKey) } else { 2 }
     }

@@ -77,6 +77,12 @@ function Set-PreservedFrameGenerationSettings {
     if ([bool]$Snapshot.enabledExists) {
         Set-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationEnabled' -Value ([bool]$Snapshot.enabled)
     }
+    if ($Snapshot.PSObject.Properties.Name -contains 'uiMask' -and (Test-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationUIMask')) {
+        Set-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationUIMask' -Value ([bool]$Snapshot.uiMask)
+    }
+    if ($Snapshot.PSObject.Properties.Name -contains 'dlssUiMask' -and (Test-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationDLSSUIMask')) {
+        Set-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationDLSSUIMask' -Value ([bool]$Snapshot.dlssUiMask)
+    }
     if ([bool]$Snapshot.multiplierExists) {
         Set-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationMultiplier' -Value ([int]$Snapshot.multiplier)
     }
@@ -169,6 +175,8 @@ try {
             path = $settingsPath
             enabledExists = $enabledExists
             enabled = if ($enabledExists) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationEnabled') } else { $false }
+            uiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationUIMask') { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationUIMask') } else { $true }
+            dlssUiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationDLSSUIMask') { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationDLSSUIMask') } else { $false }
             multiplierExists = $multiplierExists
             multiplier = if ($multiplierExists) { [int](Get-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationMultiplier') } else { 2 }
         }

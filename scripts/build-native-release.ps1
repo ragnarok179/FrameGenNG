@@ -28,6 +28,7 @@ $script:PatchPaths = @(
     Join-Path $script:RendererRoot 'beamng-041.patch'
     Join-Path $script:RendererRoot 'framegenng-108.patch'
     Join-Path $script:RendererRoot 'vulkan-native-fsr-repair.patch'
+    Join-Path $script:RendererRoot 'framegenng-ui-mask.patch'
 )
 $script:ResourceTemplatePath = Join-Path $script:RendererRoot 'FrameGenNG.rc'
 

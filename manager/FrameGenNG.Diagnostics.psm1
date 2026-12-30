@@ -306,6 +306,8 @@ function Get-FrameGenNGBeamNGSettingsSnapshot {
         'GraphicDisplayRefreshRate',
         'GraphicFullscreen',
         'BeamNGFrameGenerationEnabled',
+        'BeamNGFrameGenerationUIMask',
+        'BeamNGFrameGenerationDLSSUIMask',
         'BeamNGFrameGenerationMultiplier'
     )) {
         if ($settings.PSObject.Properties.Name -contains $name) { $snapshot[$name] = $settings.$name }

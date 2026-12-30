@@ -3,6 +3,8 @@ $ErrorActionPreference = 'Stop'
 
 $script:ProductName = 'FrameGenNG'
 $script:StateFileName = 'install-state.json'
+$script:SettingsUiMaskKey = 'BeamNGFrameGenerationUIMask'
+$script:SettingsDlssUiMaskKey = 'BeamNGFrameGenerationDLSSUIMask'
 $script:SettingsEnabledKey = 'BeamNGFrameGenerationEnabled'
 $script:SettingsMultiplierKey = 'BeamNGFrameGenerationMultiplier'
 $script:RestorePointSchemaVersion = 1
@@ -122,6 +124,8 @@ function Get-FrameGenNGGameStrings {
 
     $strings = @{
         en = @{
+            UiMask = "UI mask (recommended)"
+            UiMaskDlss = "UI mask (Not recommended for DLSS)"
             Heading = 'Frame Generation'
             Enabled = 'Enable Frame Generation'
             EnabledTooltip = 'Inserts generated frames between frames rendered by the game.'
@@ -130,6 +134,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = '2× — Recommended'
         }
         fr = @{
+            UiMask = "Masque de l’interface (recommandé)"
+            UiMaskDlss = "Masque de l’interface (Non recommandé pour le DLSS)"
             Heading = "Génération d’images"
             Enabled = "Activer la génération d’images"
             EnabledTooltip = "Insère des images générées entre les images rendues par le jeu."
@@ -138,6 +144,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = "2× — Recommandé"
         }
         de = @{
+            UiMask = "UI-Maske (empfohlen)"
+            UiMaskDlss = "UI-Maske (für DLSS nicht empfohlen)"
             Heading = 'Frame-Generierung'
             Enabled = 'Frame-Generierung aktivieren'
             EnabledTooltip = 'Fügt generierte Bilder zwischen den vom Spiel gerenderten Bildern ein.'
@@ -146,6 +154,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = '2× — Empfohlen'
         }
         es = @{
+            UiMask = "Máscara de interfaz (recomendada)"
+            UiMaskDlss = "Máscara de interfaz (no recomendada para DLSS)"
             Heading = 'Generación de fotogramas'
             Enabled = 'Activar generación de fotogramas'
             EnabledTooltip = 'Inserta fotogramas generados entre los fotogramas renderizados por el juego.'
@@ -154,6 +164,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = '2× — Recomendado'
         }
         it = @{
+            UiMask = "Maschera interfaccia (consigliata)"
+            UiMaskDlss = "Maschera interfaccia (non consigliata per DLSS)"
             Heading = 'Generazione fotogrammi'
             Enabled = 'Attiva generazione fotogrammi'
             EnabledTooltip = 'Inserisce fotogrammi generati tra quelli renderizzati dal gioco.'
@@ -162,6 +174,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = '2× — Consigliato'
         }
         pt = @{
+            UiMask = "Máscara da interface (recomendada)"
+            UiMaskDlss = "Máscara da interface (não recomendada para DLSS)"
             Heading = 'Geração de quadros'
             Enabled = 'Ativar geração de quadros'
             EnabledTooltip = 'Insere quadros gerados entre os quadros renderizados pelo jogo.'
@@ -170,6 +184,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = '2× — Recomendado'
         }
         pl = @{
+            UiMask = "Maska interfejsu (zalecane)"
+            UiMaskDlss = "Maska interfejsu (niezalecana dla DLSS)"
             Heading = 'Generowanie klatek'
             Enabled = 'Włącz generowanie klatek'
             EnabledTooltip = 'Wstawia wygenerowane klatki pomiędzy klatki renderowane przez grę.'
@@ -178,6 +194,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = '2× — Zalecane'
         }
         ru = @{
+            UiMask = "Маска интерфейса (рекомендуется)"
+            UiMaskDlss = "Маска интерфейса (не рекомендуется для DLSS)"
             Heading = 'Генерация кадров'
             Enabled = 'Включить генерацию кадров'
             EnabledTooltip = 'Вставляет сгенерированные кадры между кадрами, отрисованными игрой.'
@@ -186,6 +204,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = '2× — Рекомендуется'
         }
         zh = @{
+            UiMask = "界面遮罩（推荐）"
+            UiMaskDlss = "界面遮罩（不推荐用于 DLSS）"
             Heading = '帧生成'
             Enabled = '启用帧生成'
             EnabledTooltip = '在游戏渲染的帧之间插入生成帧。'
@@ -194,6 +214,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = '2× — 推荐'
         }
         ja = @{
+            UiMask = "UI マスク（推奨）"
+            UiMaskDlss = "UI マスク（DLSS では非推奨）"
             Heading = 'フレーム生成'
             Enabled = 'フレーム生成を有効にする'
             EnabledTooltip = 'ゲームがレンダリングしたフレームの間に生成フレームを挿入します。'
@@ -202,6 +224,8 @@ function Get-FrameGenNGGameStrings {
             Recommended = '2× — 推奨'
         }
         ko = @{
+            UiMask = "UI 마스크 (권장)"
+            UiMaskDlss = "UI 마스크 (DLSS 사용 시 권장하지 않음)"
             Heading = '프레임 생성'
             Enabled = '프레임 생성 활성화'
             EnabledTooltip = '게임에서 렌더링한 프레임 사이에 생성된 프레임을 삽입합니다.'
@@ -844,12 +868,13 @@ function New-FrameGenNGToggleItem {
     param(
         [Parameter(Mandatory)][string]$Label,
         [Parameter(Mandatory)][string]$Tooltip,
-        [Parameter(Mandatory)][string]$VisibleCondition
+        [Parameter(Mandatory)][string]$VisibleCondition,
+        [string]$Setting = $script:SettingsEnabledKey
     )
 
     return [pscustomobject][ordered]@{
         version = '0.40'; label = $Label; tooltip = $Tooltip
-        setting = $script:SettingsEnabledKey; interactive = $true; condition_always_off = $false
+        setting = $Setting; interactive = $true; condition_always_off = $false
         condition_not_shipping = $false; condition_simplemenu = ''; condition_visible = $VisibleCondition
         condition_enabled = ''; itemType = 'checkbox'; component = 'OptionsCheckbox'; separateLabel = $true
         manualApply = $false; manualLua = ''; lua = ''; luaOff = ''; valueOn = $true; valueOff = $false
@@ -918,7 +943,9 @@ function Get-GraphicsLayoutPatch {
             )
             lua = ''; basic_interaction = $false
             search = @('label', 'caption', 'tooltip', 'setting', 'optionsSource', 'options')
-        }
+        },
+        (New-FrameGenNGToggleItem -Label $text.UiMaskDlss -Tooltip $text.UiMaskDlss -Setting $script:SettingsDlssUiMaskKey -VisibleCondition 'FrameGenNGDlssMaskVisible'),
+        (New-FrameGenNGToggleItem -Label $text.UiMask -Tooltip $text.UiMask -Setting $script:SettingsUiMaskKey -VisibleCondition 'FrameGenNGUiMaskVisible')
     )
 
     $newItems = [System.Collections.Generic.List[object]]::new()
@@ -945,6 +972,8 @@ function Get-ConditionsPatch {
     $requiredConditions = @(
         'FrameGenNGSupportedUpscalerSelected',
         'FrameGenNGRestartRequired',
+        'FrameGenNGUiMaskVisible',
+        'FrameGenNGDlssMaskVisible',
         'FrameGenNGMultiFrameUpscalerSelected',
         'FrameGenNGFixedMultiplierUpscalerSelected'
     )
@@ -983,6 +1012,12 @@ function Get-ConditionsPatch {
     $addition = @'
     FrameGenNGSupportedUpscalerSelected(values) {
       return frameGenNGSupported(values)
+    },
+    FrameGenNGDlssMaskVisible(values) {
+      return frameGenNGReady(values) && values.BeamNGFrameGenerationEnabled === true && values.GraphicAntialiasType === "dlss"
+    },
+    FrameGenNGUiMaskVisible(values) {
+      return frameGenNGReady(values) && values.BeamNGFrameGenerationEnabled === true && values.GraphicAntialiasType !== "dlss"
     },
     FrameGenNGRestartRequired(values) {
       return !!frameGenNGStartupUpscaler && frameGenNGSupported(values) && !frameGenNGReady(values)
@@ -1253,9 +1288,13 @@ function Install-FrameGenNG {
         $settings = ConvertFrom-FrameGenNGJsonFile -Path $settingsPath
         $settingsState = @(
             Get-OriginalSettingState -Settings $settings -Name $script:SettingsEnabledKey
+            Get-OriginalSettingState -Settings $settings -Name $script:SettingsUiMaskKey
+            Get-OriginalSettingState -Settings $settings -Name $script:SettingsDlssUiMaskKey
             Get-OriginalSettingState -Settings $settings -Name $script:SettingsMultiplierKey
         )
         Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsEnabledKey -Value $false
+        Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsUiMaskKey -Value $true
+        Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey -Value $false
         Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsMultiplierKey -Value 2
         Write-JsonFile -Value $settings -Path $settingsPath -Depth 100
         Clear-BeamNGShaderCache -UserRoot $userRoot
@@ -1407,12 +1446,16 @@ function Reinstall-FrameGenNG {
     $settingsPath = [string]$state.settingsPath
     $settings = ConvertFrom-FrameGenNGJsonFile -Path $settingsPath
     $enabled = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsEnabledKey) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsEnabledKey) } else { $false }
+    $uiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsUiMaskKey) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsUiMaskKey) } else { $true }
+    $dlssUiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey) } else { $false }
     $multiplier = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsMultiplierKey) { [int](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsMultiplierKey) } else { 2 }
     New-FrameGenNGRestorePoint -UserRoot $userRoot -Reason 'before-reinstall' -GameRoot $gameRootResolved -LauncherIni $LauncherIni | Out-Null
     Uninstall-FrameGenNG -GameRoot $gameRootResolved -LauncherIni $LauncherIni -SkipRestorePoint | Out-Null
     $installationState = Install-FrameGenNG -GameRoot $gameRootResolved -LauncherIni $LauncherIni -Profile $profile -SkipRestorePoint
     $settings = ConvertFrom-FrameGenNGJsonFile -Path $settingsPath
     Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsEnabledKey -Value $enabled
+    Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsUiMaskKey -Value $uiMask
+    Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey -Value $dlssUiMask
     Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsMultiplierKey -Value $multiplier
     Write-JsonFile -Value $settings -Path $settingsPath -Depth 100
     return $installationState
