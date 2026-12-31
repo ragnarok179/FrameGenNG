@@ -1,0 +1,93 @@
+diff --git a/FrameGenNGEngine/dllmain.cpp b/FrameGenNGEngine/dllmain.cpp
+--- a/FrameGenNGEngine/dllmain.cpp
++++ b/FrameGenNGEngine/dllmain.cpp
+@@ -725,6 +725,11 @@
+         {
+             do
+             {
++                if (_passThruMode)
++                {
++                    originalModule = NtdllProxy::LoadLibraryExW_Ldr(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
++                    break;
++                }
+                 auto pluginFilePath = pluginPath / L"dxgi.dll";
+                 originalModule = NtdllProxy::LoadLibraryExW_Ldr(pluginFilePath.wstring().c_str(), NULL, 0);
+ 
+@@ -1615,6 +1620,8 @@
+         }
+ 
+         CheckForExcludedProcess();
++        if (!_passThruMode && !FGHooks::IsBeamNGInstallationReady(Util::DllPath().parent_path()))
++            _passThruMode = true;
+ 
+         if (_passThruMode)
+         {
+diff --git a/FrameGenNGEngine/hooks/FG_Hooks.h b/FrameGenNGEngine/hooks/FG_Hooks.h
+--- a/FrameGenNGEngine/hooks/FG_Hooks.h
++++ b/FrameGenNGEngine/hooks/FG_Hooks.h
+@@ -10,6 +10,7 @@
+     // Selects the matching FG engine from BeamNG's saved upscaler before the
+     // renderer copies Config into its active state.
+     static void ConfigureBeamNGFrameGeneration();
++    static bool IsBeamNGInstallationReady(const std::filesystem::path& bin) noexcept;
+ 
+     // Applies live BeamNG FG settings from render APIs that do not pass through
+     // the DXGI present hook (notably native Vulkan).
+diff --git a/FrameGenNGEngine/hooks/FG_Hooks.cpp b/FrameGenNGEngine/hooks/FG_Hooks.cpp
+--- a/FrameGenNGEngine/hooks/FG_Hooks.cpp
++++ b/FrameGenNGEngine/hooks/FG_Hooks.cpp
+@@ -477,6 +477,54 @@
+     LOG_INFO("BeamNG frame-generation settings applied: enabled={}, multiplier={}x", enabled, multiplier);
+ }
+ } // namespace
++
++// No provider loading, driver calls or full DLL hashing under the loader lock.
++// A partial install must use the existing system DXGI forwarding path.
++bool FGHooks::IsBeamNGInstallationReady(const std::filesystem::path& bin) noexcept
++{
++    try
++    {
++        const auto settings = BeamNGSettingsPath();
++        if (settings.empty() || !std::filesystem::is_regular_file(bin / L"FrameGenNG.ini"))
++            return false;
++        const auto user = settings.parent_path().parent_path();
++        const auto path = user / L"FrameGenNG/install-state.json";
++        if (std::filesystem::file_size(path) > 1024 * 1024)
++            return false;
++        std::ifstream input(path, std::ios::binary);
++        if (!input)
++            return false;
++        const auto state = nlohmann::json::parse(input, nullptr, false);
++        if (!state.is_object() || state.value("product", "") != "FrameGenNG")
++            return false;
++        const auto& files = state.at("startupBinaries");
++        if (!files.is_array() || files.empty() || files.size() > 128)
++            return false;
++        bool foundRenderer = false;
++        for (const auto& file : files)
++        {
++            const auto name = file.at("path").get<std::string>();
++            if (name.empty() || name.front() == '/' || name.find("..") != std::string::npos ||
++                name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-") != std::string::npos)
++                return false;
++            const auto target = bin / name;
++            WIN32_FILE_ATTRIBUTE_DATA attrs {};
++            if (!GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &attrs) ||
++                (attrs.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
++                return false;
++            const auto bytes = (uint64_t(attrs.nFileSizeHigh) << 32) | attrs.nFileSizeLow;
++            const auto modified = (uint64_t(attrs.ftLastWriteTime.dwHighDateTime) << 32) | attrs.ftLastWriteTime.dwLowDateTime;
++            if (!bytes || bytes != file.at("bytes").get<uint64_t>() || modified != file.at("modified").get<uint64_t>())
++                return false;
++            foundRenderer |= name == "dxgi.dll";
++        }
++        return foundRenderer;
++    }
++    catch (...)
++    {
++        return false;
++    }
++}
+ 
+ void FGHooks::ConfigureBeamNGFrameGeneration()
+ {

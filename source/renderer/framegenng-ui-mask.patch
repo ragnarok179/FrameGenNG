@@ -26,49 +26,28 @@ index 69d44bd..f6184ea 100644
                                  State::Instance().activeFgInput == FGInput::Upscaler &&
                                  Config::Instance()->FGHUDFix.value_or_default();
          if (d3d12Module != nullptr && (Config::Instance()->OverlayMenu.value_or_default() || trackFsrUI))
-diff --git a/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp b/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp
-index 0134e3c..2702335 100644
---- a/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp
-+++ b/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp
-@@ -463,7 +463,17 @@ bool IFGFeature_Vk::SetResource(VkFGResource* inputResource)
- 
-         if (!flipped)
-         {
--            if (!CopyImage(resource.cmdBuffer, resource, _copies[fIndex][type], resource.format))
-+            auto copyFormat = resource.format;
-+            if (resource.beamPass && type == FG_ResourceType::HudlessColor && copyFormat != _swapchainFormat)
-+            {
-+                VkFormatProperties src {}, dst {};
-+                vkGetPhysicalDeviceFormatProperties(_physicalDevice, copyFormat, &src);
-+                vkGetPhysicalDeviceFormatProperties(_physicalDevice, _swapchainFormat, &dst);
-+                if (!(src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
-+                    !(dst.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return false;
-+                copyFormat = _swapchainFormat;
-+            }
-+            if (!CopyImage(resource.cmdBuffer, resource, _copies[fIndex][type], copyFormat))
-                 return false;
- 
-             if (willFlip)
-diff --git a/FrameGenNGEngine/framegen/dlssg/BeamDlssUi.h b/FrameGenNGEngine/framegen/dlssg/BeamDlssUi.h
+diff --git a/FrameGenNGEngine/framegen/BeamUiLayers.h b/FrameGenNGEngine/framegen/BeamUiLayers.h
 new file mode 100644
-index 0000000..1dc26f2
+index 0000000..51270d2
 --- /dev/null
-+++ b/FrameGenNGEngine/framegen/dlssg/BeamDlssUi.h
-@@ -0,0 +1,169 @@
++++ b/FrameGenNGEngine/framegen/BeamUiLayers.h
+@@ -0,0 +1,228 @@
 +#pragma once
 +#include <shaders/Shader_Dx12Utils.h>
 +#include <shaders/Shader_Dx12.h>
 +
-+#include "DlssHud.h"
-+
-+class BeamDlssUi final : public Shader_Dx12
++// Only scene capture and alpha extraction are shared. The provider owns
++// the lifetime of the resulting textures and the actual composition.
++template<class SlotPolicy>
++class BeamUiLayers : public Shader_Dx12
 +{
 +    FrameDescriptorHeap heaps[BUFFER_COUNT];
 +    // Queue-local scratch, only read and written on the same direct queue.
++    ID3D12PipelineState* packedPipeline = nullptr;
 +    ID3D12Resource* finalCopy = nullptr;
 +    ID3D12Resource* readback = nullptr;
 +    int sampleSlot = -1;
-+    bool rgb10=false;
++    bool packedAlpha = false;
 +    UINT sampleWidth = 0, stride = 0;
 +    static constexpr UINT rows = 32;
 +    void SampleCoverage(int slot, UINT64 frame, ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui)
@@ -86,19 +65,19 @@ index 0000000..1dc26f2
 +                    for (UINT x=0;x<sampleWidth;x+=4)
 +                    {
 +                        const auto hi = static_cast<const BYTE*>(ptr)[y*stride + x*4 + 3];
-+                        const auto a=rgb10 ? (hi>>6)*85 : int(hi);
++                        const auto a=packedAlpha ? (hi>>6)*85 : int(hi);
 +                        visible += a != 0;
 +                        solid += a == 255;
 +                    }
 +                D3D12_RANGE none {0,0};
 +                readback->Unmap(0,&none);
-+                LOG_DEBUG("DLSS UI coverage visible={} solid={} samples={}",visible,solid,rows*((sampleWidth+3)/4));
++                LOG_DEBUG("Beam split UI coverage visible={} solid={} samples={}",visible,solid,rows*((sampleWidth+3)/4));
 +            }
 +            sampleSlot = -1;
 +        }
 +        if (sampleSlot >= 0 || frame % 120) return;
 +        const auto desc = ui->GetDesc();
-+        rgb10=desc.Format==DXGI_FORMAT_R10G10B10A2_UNORM;
++        packedAlpha = desc.Format==DXGI_FORMAT_R10G10B10A2_UNORM;
 +        sampleWidth = UINT(desc.Width);
 +        stride = (sampleWidth*4+255u)&~255u;
 +        if (readback && readback->GetDesc().Width < UINT64(stride)*rows)
@@ -124,43 +103,67 @@ index 0000000..1dc26f2
 +    static constexpr const char* source = R"(
 +Texture2D<float4> browser : register(t0);
 +Texture2D<float4> finalColor : register(t1);
++Texture2D<float4> scene : register(t2);
 +RWTexture2D<float4> overlay : register(u0);
-+[numthreads(8,8,1)]
-+void CSMain(uint3 p:SV_DispatchThreadID)
++RWTexture2D<float4> hudless : register(u1);
++
++// BeamNG's managed DX12 encoder already writes PQ to the HDR scene
++// snapshot. FP16 describes storage here, not the transfer function.
++void SplitLayers(uint3 id, float steps)
 +{
++    uint2 p=id.xy;
 +    uint w,h,bw,bh;
 +    overlay.GetDimensions(w,h);
 +    if(p.x>=w || p.y>=h) return;
 +    browser.GetDimensions(bw,bh);
-+    // Include every texel in the scaled CEF filter footprint, including thin strokes.
-+    int2 a=int2(floor((float2(p.xy)+0.5)*float2(bw,bh)/float2(w,h)-0.5));
-+    int2 b=int2(bw-1,bh-1);
-+    float alpha=max(max(browser[clamp(a,0,b)].a,browser[clamp(a+int2(1,0),0,b)].a),
-+                    max(browser[clamp(a+int2(0,1),0,b)].a,browser[clamp(a+1,0,b)].a));
-+    // Keep BeamNG's own alpha blending and HDR transfer. This is coverage, not opacity.
-+    overlay[p.xy]=alpha>0 ? float4(finalColor[p.xy].rgb,1) : 0;
++    float2 pos=(float2(p)+0.5)*float2(bw,bh)/float2(w,h)-0.5;
++    int2 a=int2(floor(pos)), b=int2(bw-1,bh-1);
++    float2 f=frac(pos);
++    float alpha=lerp(lerp(browser[clamp(a,0,b)].a,browser[clamp(a+int2(1,0),0,b)].a,f.x),
++                     lerp(browser[clamp(a+int2(0,1),0,b)].a,browser[clamp(a+1,0,b)].a,f.x),f.y);
++    // Never let CEF coverage select a source pixel for the generator.
++    // Even the alpha channel of the clean image is independent of the UI.
++    float3 bg=saturate(scene[p].rgb);
++    hudless[p]=float4(bg,1);
++    if(alpha<=0) {
++        overlay[p]=0;
++        return;
++    }
++    float4 final=finalColor[p];
++    // Keep the residual representable even when the game blended in a different
++    // transfer space. Quantize opacity before calculating premultiplied RGB.
++    float3 bound=max((bg-final.rgb)/max(bg,1e-5),(final.rgb-bg)/max(1.0-bg,1e-5));
++    alpha=saturate(max(alpha,max(bound.x,max(bound.y,bound.z))));
++    alpha=ceil(alpha*steps)/steps;
++    overlay[p]=float4(clamp(final.rgb-(1.0-alpha)*bg,0.0,alpha),alpha);
 +}
++[numthreads(8,8,1)] void CSMain(uint3 id:SV_DispatchThreadID) { SplitLayers(id,255.0); }
++[numthreads(8,8,1)] void CSPacked(uint3 id:SV_DispatchThreadID) { SplitLayers(id,3.0); }
 +)";
 +  public:
-+    struct Pair
++    struct Pair : SlotPolicy
 +    {
-+        ID3D12Resource *browser = nullptr, *ui = nullptr;
-+        std::weak_ptr<DlssHud::Image> lease;
++        ID3D12Resource *browser = nullptr, *ui = nullptr, *scene = nullptr;
++        // Not queue-local scratch. The provider reads this slot through Present.
++        ID3D12Resource* clean = nullptr;
++        bool separated = false;
++        UINT64 submitted = 0;
 +        UINT64 frame = 0;
 +        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 +    } slots[BUFFER_COUNT];
-+    explicit BeamDlssUi(ID3D12Device* device) : Shader_Dx12("BeamDLSSUI", device)
++    explicit BeamUiLayers(ID3D12Device* device) : Shader_Dx12("BeamSplitUI", device)
 +    {
-+        if (!SetupRootSignature(device, 2, 1, 0)) return;
-+        auto blob = CompileShader(source, "CSMain", "cs_5_0");
-+        if (!blob) return;
-+        const bool ok = CreateComputeShader(device, _rootSignature, &_pipelineState, blob, {});
-+        blob->Release();
-+        _init = ok && InitHeaps(device, heaps, BUFFER_COUNT);
-+        LOG_INFO("DLSS HUD post-generation pipeline ready={}", _init);
++        if (!SetupRootSignature(device, 3, 2, 0)) return;
++        auto shader=CompileShader(source,"CSMain","cs_5_0");
++        if (!shader) return;
++        const bool ok=CreateComputeShader(device,_rootSignature,&_pipelineState,shader,{});
++        shader->Release();
++        _init=ok && InitHeaps(device,heaps,BUFFER_COUNT);
++        LOG_INFO("Beam split HUD {} ready={}", SlotPolicy::name, _init);
 +    }
-+    ~BeamDlssUi()
++    ~BeamUiLayers()
 +    {
++        DeferredRelease::Release(packedPipeline);
 +        DeferredRelease::Release(finalCopy);
 +        DeferredRelease::Release(readback);
 +        for (auto& h : heaps) h.ReleaseHeaps();
@@ -168,13 +171,16 @@ index 0000000..1dc26f2
 +        {
 +            DeferredRelease::Release(s.browser);
 +            DeferredRelease::Release(s.ui);
++            DeferredRelease::Release(s.scene);
++            DeferredRelease::Release(s.clean);
 +        }
 +    }
-+    bool Prepare(int i, UINT64 frame, ID3D12GraphicsCommandList* cmd, IDXGISwapChain* swap)
++    bool Prepare(int i, UINT64 frame, ID3D12GraphicsCommandList* cmd, IDXGISwapChain* swap, bool separate=false)
 +    {
 +        auto& s = slots[i];
-+        if (!DlssHud::Retire(i,s.lease)) return false;
-+        constexpr auto display=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++        if (!s.scene || !s.browser || !s.Retire(i)) return false;
++        constexpr auto display=SlotPolicy::native ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE :
++                                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 +        constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 +        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 +        constexpr auto copy = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -187,11 +193,29 @@ index 0000000..1dc26f2
 +        if (size.Format!=s.format || size.SampleDesc.Count!=1 || size.MipLevels!=1 ||
 +            size.DepthOrArraySize!=1 || (s.format!=DXGI_FORMAT_R8G8B8A8_UNORM &&
 +            s.format!=DXGI_FORMAT_R10G10B10A2_UNORM)) return false;
-+        if (!CreateBufferResource(_device,s.browser,copy,&finalCopy,D3D12_RESOURCE_FLAG_NONE,size.Width,size.Height,s.format) ||
-+            !CreateBufferResource(_device,s.browser,display,&s.ui,flags,size.Width,size.Height,s.format)) return false;
++        const auto input=s.scene->GetDesc();
++        const bool packedPQ=input.Format==DXGI_FORMAT_R16G16B16A16_FLOAT && size.Format==DXGI_FORMAT_R10G10B10A2_UNORM;
++        if (input.Width!=size.Width || input.Height!=size.Height || (!packedPQ && input.Format!=size.Format)) return false;
++        const auto uiFormat=SlotPolicy::native ? s.format : DXGI_FORMAT_R8G8B8A8_UNORM;
++        const bool packed=uiFormat==DXGI_FORMAT_R10G10B10A2_UNORM;
++        if (packed && !packedPipeline)
++        {
++            auto shader=CompileShader(source,"CSPacked","cs_5_0");
++            if (!shader) return false;
++            const bool ok=CreateComputeShader(_device,_rootSignature,&packedPipeline,shader,{});
++            shader->Release();
++            if (!ok) return false;
++        }
++        auto& clean=s.clean;
++        s.separated=separate;
++        if (!CreateBufferResource(_device,s.browser,display,&clean,flags,size.Width,size.Height,s.format) ||
++            !CreateBufferResource(_device,s.browser,copy,&finalCopy,D3D12_RESOURCE_FLAG_NONE,size.Width,size.Height,s.format) ||
++            !CreateBufferResource(_device,s.browser,display,&s.ui,flags,size.Width,size.Height,uiFormat)) return false;
 +        auto& h = heaps[i];
 +        CreateShaderResourceView(_device,s.browser,h.GetSrvCPU(0));
 +        CreateShaderResourceView(_device,finalCopy,h.GetSrvCPU(1));
++        CreateShaderResourceView(_device,s.scene,h.GetSrvCPU(2));
++        CreateUnorderedAccessView(_device,clean,h.GetUavCPU(1),0);
 +        CreateUnorderedAccessView(_device,s.ui,h.GetUavCPU(0),0);
 +        auto transition = [&](ID3D12Resource* tex, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
 +            auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(tex,from,to);
@@ -202,15 +226,27 @@ index 0000000..1dc26f2
 +        cmd->CopyResource(finalCopy,back.Get());
 +        transition(back.Get(),src,D3D12_RESOURCE_STATE_PRESENT);
 +        transition(finalCopy,copy,read);
++        transition(clean,display,write);
++        transition(s.scene,copy,read);
 +        transition(s.ui,display,write);
 +        transition(s.browser,copy,read);
 +
 +        ID3D12DescriptorHeap* heap = h.GetHeapCSU();
 +        cmd->SetDescriptorHeaps(1,&heap);
 +        cmd->SetComputeRootSignature(_rootSignature);
-+        cmd->SetPipelineState(_pipelineState);
++        cmd->SetPipelineState(packed ? packedPipeline : _pipelineState);
 +        cmd->SetComputeRootDescriptorTable(0,h.GetTableGPUStart());
 +        cmd->Dispatch(UINT((size.Width+7)/8),(size.Height+7)/8,1);
++        if (!SlotPolicy::native && separate)
++        {
++            transition(clean,write,src);
++            transition(back.Get(),D3D12_RESOURCE_STATE_PRESENT,copy);
++            cmd->CopyResource(back.Get(),clean);
++            transition(back.Get(),copy,D3D12_RESOURCE_STATE_PRESENT);
++            transition(clean,src,display);
++        }
++        else transition(clean,write,display);
++        transition(s.scene,read,copy);
 +        transition(s.browser,read,copy);
 +        transition(finalCopy,read,copy);
 +        if (spdlog::default_logger()->should_log(spdlog::level::debug) && (sampleSlot == i || frame%120 == 0))
@@ -223,6 +259,53 @@ index 0000000..1dc26f2
 +
 +        return true;
 +    }
++};
+diff --git a/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp b/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp
+index 0134e3c..2702335 100644
+--- a/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp
++++ b/FrameGenNGEngine/framegen/IFGFeature_Vk.cpp
+@@ -463,7 +463,17 @@ bool IFGFeature_Vk::SetResource(VkFGResource* inputResource)
+
+         if (!flipped)
+         {
+-            if (!CopyImage(resource.cmdBuffer, resource, _copies[fIndex][type], resource.format))
++            auto copyFormat = resource.format;
++            if (resource.beamPass && type == FG_ResourceType::HudlessColor && copyFormat != _swapchainFormat)
++            {
++                VkFormatProperties src {}, dst {};
++                vkGetPhysicalDeviceFormatProperties(_physicalDevice, copyFormat, &src);
++                vkGetPhysicalDeviceFormatProperties(_physicalDevice, _swapchainFormat, &dst);
++                if (!(src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
++                    !(dst.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return false;
++                copyFormat = _swapchainFormat;
++            }
++            if (!CopyImage(resource.cmdBuffer, resource, _copies[fIndex][type], copyFormat))
+                 return false;
+
+             if (willFlip)
+diff --git a/FrameGenNGEngine/framegen/dlssg/BeamDlssUi.h b/FrameGenNGEngine/framegen/dlssg/BeamDlssUi.h
+new file mode 100644
+index 0000000..84cc591
+--- /dev/null
++++ b/FrameGenNGEngine/framegen/dlssg/BeamDlssUi.h
+@@ -0,0 +1,18 @@
++#pragma once
++#include "DlssHud.h"
++#include <framegen/BeamUiLayers.h>
++
++struct DlssOverlaySlot
++{
++    static constexpr bool native = false;
++    static constexpr const char* name = "DLSS";
++    std::weak_ptr<DlssHud::Image> lease;
++    bool Retire(int i) { return DlssHud::Retire(i,lease); }
++};
++class BeamDlssUi final : public BeamUiLayers<DlssOverlaySlot>
++{
++  public:
++    using BeamUiLayers<DlssOverlaySlot>::BeamUiLayers;
++    bool tagActive = false;
++    bool tagErrorLogged = false;
 +};
 diff --git a/FrameGenNGEngine/framegen/dlssg/DLSSG_Common.cpp b/FrameGenNGEngine/framegen/dlssg/DLSSG_Common.cpp
 index ab7e584..fc146a4 100644
@@ -268,7 +351,7 @@ index fd14fee..0ec1e6a 100644
      // Fills _frameToken and sends the frame's constants, pauses FG when Streamline refuses them
      bool SetConstants(int fIndex, uint32_t frameId, uint32_t mvWidth, uint32_t mvHeight);
 diff --git a/FrameGenNGEngine/framegen/dlssg/DLSSG_Dx12.cpp b/FrameGenNGEngine/framegen/dlssg/DLSSG_Dx12.cpp
-index 0d0dfbf..30c94a3 100644
+index 0d0dfbf..a892232 100644
 --- a/FrameGenNGEngine/framegen/dlssg/DLSSG_Dx12.cpp
 +++ b/FrameGenNGEngine/framegen/dlssg/DLSSG_Dx12.cpp
 @@ -1,6 +1,8 @@
@@ -292,7 +375,57 @@ index 0d0dfbf..30c94a3 100644
      if (!_noHudless[fIndex])
      {
          auto res = &_frameResources[fIndex][FG_ResourceType::HudlessColor];
-@@ -382,6 +379,8 @@ void DLSSG_Dx12::ReleaseObjects()
+@@ -282,6 +279,49 @@ bool DLSSG_Dx12::Dispatch()
+     if (!SetConstants(fIndex, static_cast<uint32_t>(willDispatchFrame), (uint32_t) mv->width, mv->height))
+         return false;
+
++    // SetConstants established the same frame token used for depth and motion.
++    // The scene was submitted before Present. No temporary copy or second UI
++    // composition inside the provider: the physical output owns the overlay.
++    if (_beamUi && _frameToken && StreamlineProxy::SetTagForFrame())
++    {
++        auto& slot=_beamUi->slots[fIndex];
++        const bool valid=willDispatchFrame && slot.submitted==willDispatchFrame &&
++                         slot.separated && slot.clean && slot.format==State::Instance().currentSwapchainDesc.BufferDesc.Format;
++        if (valid || _beamUi->tagActive)
++        {
++            sl::Resource color {};
++            sl::ResourceTag tag {nullptr,sl::kBufferTypeHUDLessColor,sl::ResourceLifecycle::eValidUntilPresent};
++            if (valid)
++            {
++                const auto desc=slot.clean->GetDesc();
++                color.type=sl::ResourceType::eTex2d;
++                color.native=slot.clean;
++                color.state=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++                color.width=UINT(desc.Width);
++                color.height=desc.Height;
++                tag.extent.width=color.width;
++                tag.extent.height=color.height;
++                tag.resource=&color;
++            }
++            const auto result=StreamlineProxy::SetTagForFrame()(*_frameToken,_viewport,&tag,1,nullptr);
++            if (result==sl::Result::eOk)
++            {
++                if (_beamUi->tagActive!=valid || willDispatchFrame%120==0 || _beamUi->tagErrorLogged)
++                    LOG_DEBUG("DLSS HUDLessColor frame={} active={} format={} size={}x{} result=ok",
++                        willDispatchFrame,valid,int(slot.format),color.width,color.height);
++                _beamUi->tagActive=valid;
++                _beamUi->tagErrorLogged=false;
++            }
++            else if (!_beamUi->tagErrorLogged)
++            {
++                // The actual backbuffer is already HUD-free. A tag failure
++                // must not disable FG or remove the physical overlay.
++                LOG_WARN("DLSS HUDLessColor frame={} active={} result={}",willDispatchFrame,valid,int(result));
++                _beamUi->tagErrorLogged=true;
++            }
++        }
++    }
++
+     LOG_DEBUG("Result: Ok");
+
+     return true;
+@@ -382,6 +422,8 @@ void DLSSG_Dx12::ReleaseObjects()
          _uiAllocatorFenceValues[i] = 0;
      }
  
@@ -301,7 +434,7 @@ index 0d0dfbf..30c94a3 100644
      _renderUI.reset();
      _hudlessCompare.reset();
      _mvFlip.reset();
-@@ -520,8 +519,55 @@ void DLSSG_Dx12::CreateObjects(ID3D12Device* InDevice)
+@@ -520,8 +562,62 @@ void DLSSG_Dx12::CreateObjects(ID3D12Device* InDevice)
      } while (false);
  }
  
@@ -309,8 +442,9 @@ index 0d0dfbf..30c94a3 100644
 +                               ID3D12Resource* scene, bool inPlace, DXGI_FORMAT format)
 +{
 +    if (!_device || !cmd || !browser || !scene || !_frameCount || !IsActive() || IsPaused() ||
-+        (format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R10G10B10A2_UNORM &&
-+         format != DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
++        (format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R10G10B10A2_UNORM) ||
++        ((scene->GetDesc().Flags | browser->GetDesc().Flags) & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
++        return false;
 +    const auto i = GetIndex();
 +    std::unique_lock lock(_resourceMutex[i]);
 +    if (!_beamUi) _beamUi = std::make_shared<BeamDlssUi>(_device);
@@ -319,7 +453,9 @@ index 0d0dfbf..30c94a3 100644
 +    if (s.frame == _frameCount) return false;
 +    s.frame = 0;
 +    constexpr auto pixel = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-+    if (!CopyResource(cmd,browser,&s.browser,pixel)) return false;
++    if (!CopyResource(cmd,browser,&s.browser,pixel) ||
++        !CopyResource(cmd,scene,&s.scene,inPlace ? D3D12_RESOURCE_STATE_RENDER_TARGET : pixel))
++        return false;
 +    s.format = format;
 +    s.frame = _frameCount;
 +    return true;
@@ -332,8 +468,12 @@ index 0d0dfbf..30c94a3 100644
 +    if (!frame || s.frame != frame || s.format != State::Instance().currentSwapchainDesc.BufferDesc.Format)
 +        return false;
 +    s.frame = 0;
++    // If the game is between SDR and HDR modes, keep its original frame.
++    const bool hdr=s.format==DXGI_FORMAT_R10G10B10A2_UNORM;
++    if (hdr!=BeamNGHdrBridge::IsActive() || (hdr && !BeamNGHdrBridge::UsesPqProvider())) return false;
 +    auto* cmd=GetUICommandList(i);
-+    return cmd && _beamUi->Prepare(i,frame,cmd,_swapChain);
++    const bool separate=DlssHud::CanSeparate(_hwnd,State::Instance().currentSwapchainDesc.BufferDesc);
++    return cmd && _beamUi->Prepare(i,frame,cmd,_swapChain,separate);
 +}
 +
 +static void ReportDlssMemory(IDXGISwapChain* sc, ID3D12Device* device, bool masked)
@@ -357,24 +497,26 @@ index 0d0dfbf..30c94a3 100644
      auto fIndex = GetIndexWillBeDispatched();
      LOG_DEBUG("fIndex: {}", fIndex);
  
-@@ -589,9 +635,13 @@ bool DLSSG_Dx12::Present()
+@@ -589,9 +685,15 @@ bool DLSSG_Dx12::Present()
          }
      }
  
 -    bool result = false;
 -
 -    // if (IsActive() && !IsPaused())
++    bool published=false;
 +    UINT64 hudFrame=0;
 +    if (_beamUi && fIndex >= 0 && fIndex < BUFFER_COUNT)
 +    {
++        _beamUi->slots[fIndex].submitted=0;
 +        const auto frame = _beamUi->slots[fIndex].frame;
-+        if (frame && frame > _lastDispatchedFrame && frame <= _frameCount && PrepareBeamUi(fIndex,uint32_t(frame)))
++        if (frame && frame > _lastDispatchedFrame && frame == _frameCount && PrepareBeamUi(fIndex,uint32_t(frame)))
 +            hudFrame=frame;
 +    }
      {
          if (_uiCommandListResetted[fIndex])
          {
-@@ -603,7 +653,15 @@ bool DLSSG_Dx12::Present()
+@@ -603,7 +705,17 @@ bool DLSSG_Dx12::Present()
              else
                  LOG_ERROR("_uiCommandList[{}]->Close() error: {:X}", fIndex, (UINT) closeResult);
  
@@ -384,24 +526,32 @@ index 0d0dfbf..30c94a3 100644
 +            if (hudFrame && closeResult==S_OK && SUCCEEDED(signal))
 +            {
 +                auto& slot=_beamUi->slots[fIndex];
-+                DlssHud::Publish(fIndex,slot.lease,slot.ui,_uiFence,value,hudFrame,_hwnd);
++                slot.submitted=hudFrame;
++                DlssHud::Publish(fIndex,slot.lease,slot.ui,_uiFence,value,hudFrame,_hwnd,slot.format,slot.separated);
++                published=true;
 +                if (hudFrame%120==0)
-+                    LOG_DEBUG("DLSS HUD captured source={} format={} fence={}",hudFrame,int(slot.format),value);
++                    LOG_DEBUG("DLSS HUD split={} frame={} scene={} output={} fence={}",slot.separated,hudFrame,int(slot.scene->GetDesc().Format),int(slot.format),value);
 +            }
  
              _uiCommandListResetted[fIndex] = false;
          }
-@@ -632,7 +690,9 @@ bool DLSSG_Dx12::Present()
+@@ -622,6 +734,8 @@ bool DLSSG_Dx12::Present()
+         }
+     }
+
++    // A missed capture retains the original composited backbuffer.
++    if (!published && _beamUi) DlssHud::Clear();
+     if ((_fgFramePresentId - _lastFGFramePresentId) > 3 && IsActive() && !_waitingNewFrameData)
+     {
+         LOG_DEBUG("Pausing FG");
+@@ -632,6 +746,7 @@ bool DLSSG_Dx12::Present()
  
      _fgFramePresentId++;
  
--    return Dispatch();
-+    const bool dispatched=Dispatch();
-+    if (!dispatched || !BeamUiMask::enabled.load()) DlssHud::Clear();
-+    return dispatched;
++    // A skipped interpolation can still present the real, separated frame.
+     return Dispatch();
  }
  
- bool DLSSG_Dx12::SetResource(Dx12Resource* inputResource)
 diff --git a/FrameGenNGEngine/framegen/dlssg/DLSSG_Dx12.h b/FrameGenNGEngine/framegen/dlssg/DLSSG_Dx12.h
 index c98a000..2381623 100644
 --- a/FrameGenNGEngine/framegen/dlssg/DLSSG_Dx12.h
@@ -428,17 +578,17 @@ index c98a000..2381623 100644
      bool CreateSwapchainInternal(IDXGIFactory* factory, ID3D12CommandQueue* cmdQueue, DXGI_SWAP_CHAIN_DESC* desc,
 diff --git a/FrameGenNGEngine/framegen/dlssg/DlssHud.h b/FrameGenNGEngine/framegen/dlssg/DlssHud.h
 new file mode 100644
-index 0000000..dbe3604
+index 0000000..12a5f96
 --- /dev/null
 +++ b/FrameGenNGEngine/framegen/dlssg/DlssHud.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,97 @@
 +#pragma once
 +#include <wrl/client.h>
 +#include <mutex>
 +#include <memory>
 +#include <d3d12.h>
 +
-+// Hand off completed private HUD textures between the game and DLSS present queues.
++// Publish only after the producer queue has submitted the texture and its signal.
 +// Never wait for a future game frame from the presentation thread.
 +namespace DlssHud
 +{
@@ -447,12 +597,38 @@ index 0000000..dbe3604
 +    Microsoft::WRL::ComPtr<ID3D12Fence> ready;
 +    UINT64 value, frame, stamp;
 +    HWND window;
++    DXGI_FORMAT format;
++    bool separated;
 +};
 +inline std::mutex guard;
 +inline std::shared_ptr<Image> pending[BUFFER_COUNT];
++// Check that the real output queue can composite this exact surface before
++// removing any UI from the DLSS input. A probe never modifies visible pixels.
++inline HWND confirmedWindow = nullptr;
++inline DXGI_FORMAT confirmedFormat = DXGI_FORMAT_UNKNOWN;
++inline UINT64 confirmedWidth = 0, confirmedAt = 0;
++inline UINT confirmedHeight = 0;
++inline bool CanSeparate(HWND window, const DXGI_MODE_DESC& desc)
++{
++    std::lock_guard lock(guard);
++    return window && window==confirmedWindow && desc.Format==confirmedFormat &&
++        desc.Width==confirmedWidth && desc.Height==confirmedHeight &&
++        GetTickCount64()-confirmedAt < 250;
++}
++inline void Confirm(const Image& image)
++{
++    const auto desc=image.texture->GetDesc();
++    std::lock_guard lock(guard);
++    confirmedWindow=image.window;
++    confirmedFormat=image.format;
++    confirmedWidth=desc.Width;
++    confirmedHeight=desc.Height;
++    confirmedAt=GetTickCount64();
++}
 +inline void Clear()
 +{
 +    std::lock_guard lock(guard);
++    confirmedWindow=nullptr;
 +    for(auto& image:pending) image.reset();
 +}
 +inline bool Retire(int slot, std::weak_ptr<Image>& lease)
@@ -462,9 +638,11 @@ index 0000000..dbe3604
 +    return lease.expired();
 +}
 +inline void Publish(int slot, std::weak_ptr<Image>& lease, ID3D12Resource* tex,
-+                    ID3D12Fence* fence, UINT64 value, UINT64 frame, HWND window)
++                    ID3D12Fence* fence, UINT64 value, UINT64 frame, HWND window, DXGI_FORMAT format, bool separated)
 +{
 +    auto image = std::make_shared<Image>();
++    image->format=format;
++    image->separated=separated;
 +    image->texture=tex; image->ready=fence; image->value=value;
 +    image->frame=frame; image->stamp=GetTickCount64(); image->window=window;
 +    std::lock_guard lock(guard);
@@ -475,22 +653,268 @@ index 0000000..dbe3604
 +{
 +    std::lock_guard lock(guard);
 +    const auto now=GetTickCount64();
-+    // A slow frame can itself take longer than 150 ms. Accept only recent
-+    // producer frames, with a wall-clock limit if the game stops submitting.
-+    UINT64 newest=0;
++    std::shared_ptr<Image> latest;
 +    for(const auto& image:pending)
-+        if(image && image->window==window && image->frame>newest) newest=image->frame;
-+    std::shared_ptr<Image> result;
-+    for(auto& image:pending)
 +    {
-+        if(!image || image->window!=window || newest-image->frame>2 || now-image->stamp>500 ||
-+           (result && result->frame>=image->frame)) continue;
-+        const auto done=image->ready->GetCompletedValue();
-+        if(done!=UINT64_MAX && done>=image->value) result=image;
++        if (!image || image->window!=window || now-image->stamp>500 ||
++            (latest && latest->frame>=image->frame)) continue;
++        latest=image;
 +    }
-+    return result;
++    // A probe never samples the texture. For a separated frame, the
++    // producer may itself depend on this present finishing. Never enqueue
++    // a cross-queue wait, even if the producer has already queued Signal.
++    if (!latest || !latest->separated) return latest;
++    const auto size=latest->texture->GetDesc();
++    std::shared_ptr<Image> completed;
++    for (const auto& image:pending)
++    {
++        if (!image || image->window!=window || !image->separated ||
++            image->format!=latest->format || latest->frame-image->frame>2 ||
++            now-image->stamp>250 || (completed && completed->frame>=image->frame)) continue;
++        const auto desc=image->texture->GetDesc();
++        if (desc.Width!=size.Width || desc.Height!=size.Height) continue;
++        const auto done=image->ready->GetCompletedValue();
++        if (done!=UINT64_MAX && done>=image->value) completed=image;
++    }
++    return completed;
 +}
 +}
+diff --git a/FrameGenNGEngine/framegen/xefg/XeFG_Dx12.cpp b/FrameGenNGEngine/framegen/xefg/XeFG_Dx12.cpp
+index 492e555..bd7f784 100644
+--- a/FrameGenNGEngine/framegen/xefg/XeFG_Dx12.cpp
++++ b/FrameGenNGEngine/framegen/xefg/XeFG_Dx12.cpp
+@@ -1,5 +1,8 @@
+ #include "pch.h"
+ #include "XeFG_Dx12.h"
++#include <misc/BeamUiMask.h>
++#include <misc/BeamNGHdrBridge.h>
++#include <framegen/BeamUiLayers.h>
+
+ #include <hudfix/Hudfix_Dx11.h>
+ #include <hudfix/Hudfix_Dx12.h>
+@@ -359,8 +362,9 @@ bool XeFG_Dx12::CreateSwapchainInternal(IDXGIFactory* factory, ID3D12CommandQueu
+     if (Config::Instance()->FGXeFGHighResMV.value_or_default())
+         params.initFlags |= XEFG_SWAPCHAIN_INIT_FLAG_HIGH_RES_MV;
+
+-    if (!Config::Instance()->FGUIPremultipliedAlpha.value_or_default())
+-        params.initFlags |= XEFG_SWAPCHAIN_INIT_FLAG_UITEXTURE_NOT_PREMUL_ALPHA;
++    // BeamNG UI extraction produces premultiplied RGB, including HDR10.
++    params.uiMode=XEFG_SWAPCHAIN_UI_MODE_AUTO;
++    _uiComposition=false;
+
+     LOG_DEBUG("Inverted Depth: {}", Config::Instance()->FGXeFGDepthInverted.value_or_default());
+     LOG_DEBUG("Jittered Velocity: {}", Config::Instance()->FGXeFGJitteredMV.value_or_default());
+@@ -490,8 +494,9 @@ bool XeFG_Dx12::CreateSwapchain1Internal(IDXGIFactory* factory, ID3D12CommandQue
+     if (Config::Instance()->FGXeFGHighResMV.value_or_default())
+         params.initFlags |= XEFG_SWAPCHAIN_INIT_FLAG_HIGH_RES_MV;
+
+-    if (!Config::Instance()->FGUIPremultipliedAlpha.value_or_default())
+-        params.initFlags |= XEFG_SWAPCHAIN_INIT_FLAG_UITEXTURE_NOT_PREMUL_ALPHA;
++    // BeamNG UI extraction produces premultiplied RGB, including HDR10.
++    params.uiMode=XEFG_SWAPCHAIN_UI_MODE_AUTO;
++    _uiComposition=false;
+
+     LOG_DEBUG("Inverted Depth: {}", Config::Instance()->FGXeFGDepthInverted.value_or_default());
+     LOG_DEBUG("Jittered Velocity: {}", Config::Instance()->FGXeFGJitteredMV.value_or_default());
+@@ -664,6 +669,95 @@ bool XeFG_Dx12::Shutdown()
+     return true;
+ }
+
++// XeFG owns composition and consumes the original backbuffer. Both auxiliary
++// textures stay in the same slot until after Present. There is no output hook.
++struct XeUiSlot
++{
++    static constexpr bool native = true;
++    static constexpr const char* name = "XeFG";
++    bool Retire(int) { return true; }
++};
++class BeamXeUi final : public BeamUiLayers<XeUiSlot>
++{
++  public:
++    using BeamUiLayers<XeUiSlot>::BeamUiLayers;
++    bool warned=false;
++};
++
++bool XeFG_Dx12::CaptureBeamUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* browser,
++                              ID3D12Resource* scene, bool inPlace, DXGI_FORMAT format)
++{
++    if (!_device || !_swapChainContext || !cmd || !browser || !scene || !_frameCount ||
++        !IsActive() || IsPaused() || !XeFGProxy::SetUiCompositionState() ||
++        !XeFGProxy::D3D12TagFrameResource() ||
++        (format!=DXGI_FORMAT_R8G8B8A8_UNORM && format!=DXGI_FORMAT_R10G10B10A2_UNORM) ||
++        ((scene->GetDesc().Flags | browser->GetDesc().Flags) & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
++        return false;
++    const auto i=GetIndex();
++    std::unique_lock lock(_resourceMutex[i]);
++    if (!_beamUi)
++    {
++        if (Version()<feature_version{1,2,2}) return false;
++        _beamUi=std::make_shared<BeamXeUi>(_device);
++    }
++    if (!_beamUi->IsInit()) return false;
++    auto& slot=_beamUi->slots[i];
++    if (slot.frame==_frameCount) return false;
++    slot.frame=0;
++    constexpr auto pixel=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    if (!CopyResource(cmd,browser,&slot.browser,pixel) ||
++        !CopyResource(cmd,scene,&slot.scene,inPlace ? D3D12_RESOURCE_STATE_RENDER_TARGET : pixel))
++        return false;
++    slot.frame=_frameCount;
++    slot.format=format;
++    return true;
++}
++
++void XeFG_Dx12::SubmitBeamUi(int i, UINT64 frame)
++{
++    if (!_beamUi || !_swapChainContext || !XeFGProxy::SetUiCompositionState()) return;
++    auto& slot=_beamUi->slots[i];
++    const bool requested=BeamUiMask::enabled.load();
++    bool tagged=false;
++    if (requested && frame && slot.submitted==frame && slot.clean && slot.ui &&
++        slot.format==State::Instance().currentSwapchainDesc.BufferDesc.Format)
++    {
++        auto tag=[&](xefg_swapchain_resource_type_t type, ID3D12Resource* texture) {
++            const auto desc=texture->GetDesc();
++            xefg_swapchain_d3d12_resource_data_t data {};
++            data.type=type;
++            data.validity=XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT;
++            data.pResource=texture;
++            data.resourceSize={UINT(desc.Width),desc.Height};
++            data.incomingState=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++            return XeFGProxy::D3D12TagFrameResource()(_swapChainContext,nullptr,uint32_t(frame),&data);
++        };
++        const auto scene=tag(XEFG_SWAPCHAIN_RES_HUDLESS_COLOR,slot.clean);
++        const auto ui=tag(XEFG_SWAPCHAIN_RES_UI,slot.ui);
++        tagged=scene==XEFG_SWAPCHAIN_RESULT_SUCCESS && ui==XEFG_SWAPCHAIN_RESULT_SUCCESS;
++        if (!tagged && !_beamUi->warned)
++            LOG_WARN("XeFG UI frame={} scene={} ui={} format={}",frame,int(scene),int(ui),int(slot.format));
++        if (tagged && (!_uiComposition || _beamUi->warned || frame%120==0))
++            LOG_DEBUG("XeFG HUDLESS_COLOR + UI frame={} format={} both tagged",frame,int(slot.format));
++        _beamUi->warned=!tagged;
++    }
++    // AUTO accepts missing resources during loading/resize. Avoid toggling
++    // the provider on every missed capture. Only enable after a complete pair.
++    const bool enable=requested && (_uiComposition || tagged);
++    if (_uiComposition==enable) return;
++#ifndef DONT_USE_XMX
++    ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
++#endif
++    const auto result=XeFGProxy::SetUiCompositionState()(_swapChainContext,
++        enable ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED);
++    if (result==XEFG_SWAPCHAIN_RESULT_SUCCESS)
++    {
++        _uiComposition=enable;
++        LOG_INFO("XeFG UI native composition={} frame={}",enable,frame);
++    }
++    else if (frame%120==0) LOG_WARN("XeFG UI composition request failed result={}",int(result));
++}
++
+ bool XeFG_Dx12::Dispatch()
+ {
+     LOG_FUNC();
+@@ -689,28 +783,6 @@ bool XeFG_Dx12::Dispatch()
+
+     auto& state = State::Instance();
+
+-    if (XeFGProxy::SetUiCompositionState() != nullptr &&
+-        Config::Instance()->FGXeFGUIComposition.value_or_default() != _uiComposition && IsUsingHudless(fIndex))
+-    {
+-        // To prevent XeLL issues
+-        LOG_DEBUG("UI Composition state changed {}, skipping rendering for 10 frames", _uiComposition);
+-        state.WAR_xefgRequestFGToggle = true;
+-
+-        _uiComposition = Config::Instance()->FGXeFGUIComposition.value_or_default();
+-
+-        auto uiState =
+-            _uiComposition ? XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED : XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED;
+-
+-#ifndef DONT_USE_XMX
+-        ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+-#endif // !DONT_USE_XMX
+-
+-        auto uiResult = XeFGProxy::SetUiCompositionState()(_swapChainContext, uiState);
+-
+-        if (uiResult != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+-            LOG_ERROR("SetUiCompositionState error: {} ({})", magic_enum::enum_name(uiResult), (UINT) uiResult);
+-    }
+-
+     if (XeFGProxy::SetNumInterpolatedFrames() != nullptr)
+     {
+         if (Config::Instance()->FGXeFGInterpolationCount.value_or_default() > _maxInterpolationCount)
+@@ -913,6 +985,7 @@ bool XeFG_Dx12::Dispatch()
+         return false;
+     }
+
++    SubmitBeamUi(fIndex,willDispatchFrame);
+     result = XeFGProxy::SetPresentId()(_swapChainContext, frameId);
+     if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+     {
+@@ -1105,6 +1178,7 @@ void XeFG_Dx12::ReleaseObjects()
+         _uiAllocatorFenceValues[i] = 0;
+     }
+
++    _beamUi.reset();
+     _renderUI.reset();
+     _hudlessCompare.reset();
+     _mvFlip.reset();
+@@ -1313,6 +1387,24 @@ bool XeFG_Dx12::Present()
+         }
+     }
+
++    UINT64 prepared=0;
++    if (_beamUi && fIndex>=0 && fIndex<BUFFER_COUNT)
++    {
++        auto& slot=_beamUi->slots[fIndex];
++        slot.submitted=0;
++        const auto frame=slot.frame;
++        slot.frame=0;
++        const bool hdr=slot.format==DXGI_FORMAT_R10G10B10A2_UNORM;
++        if (frame && frame==_frameCount && frame>_lastDispatchedFrame && _gameCommandQueue &&
++            BeamUiMask::enabled.load() && IsActive() && !IsPaused() &&
++            slot.format==State::Instance().currentSwapchainDesc.BufferDesc.Format &&
++            hdr==BeamNGHdrBridge::IsActive() && (!hdr || BeamNGHdrBridge::UsesPqProvider()))
++        {
++            auto* cmd=GetUICommandList(fIndex);
++            if (cmd && _beamUi->Prepare(fIndex,frame,cmd,_swapChain)) prepared=frame;
++        }
++    }
++
+     bool result = false;
+
+     // if (IsActive() && !IsPaused())
+@@ -1327,7 +1419,9 @@ bool XeFG_Dx12::Present()
+             else
+                 LOG_ERROR("_uiCommandList[{}]->Close() error: {:X}", fIndex, (UINT) closeResult);
+
+-            _gameCommandQueue->Signal(_uiFence, _uiAllocatorFenceValues[fIndex]);
++            const auto signal=_gameCommandQueue->Signal(_uiFence, _uiAllocatorFenceValues[fIndex]);
++            if (prepared && closeResult==S_OK && SUCCEEDED(signal))
++                _beamUi->slots[fIndex].submitted=prepared;
+
+             _uiCommandListResetted[fIndex] = false;
+         }
+diff --git a/FrameGenNGEngine/framegen/xefg/XeFG_Dx12.h b/FrameGenNGEngine/framegen/xefg/XeFG_Dx12.h
+index 93f004a..81861fa 100644
+--- a/FrameGenNGEngine/framegen/xefg/XeFG_Dx12.h
++++ b/FrameGenNGEngine/framegen/xefg/XeFG_Dx12.h
+@@ -25,6 +25,8 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
+     bool _infiniteDepth = false;
+     std::optional<bool> _haveHudless = std::nullopt;
+     bool _uiComposition = false;
++    std::shared_ptr<class BeamXeUi> _beamUi;
++    void SubmitBeamUi(int index, UINT64 frame);
+
+     // Dynamic MFG
+     XeFG_DynamicMFG _dynamic;
+@@ -45,6 +47,8 @@ class XeFG_Dx12 : public virtual IFGFeature_Dx12
+     void CreateObjects(ID3D12Device* InDevice) override final;
+
+   public:
++    bool CaptureBeamUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* browser,
++                       ID3D12Resource* scene, bool inPlace, DXGI_FORMAT format);
+     // Uses a temporary context, works before our FG swapchain exists. Returns 0 on failure
+     static int QueryMaxInterpolationCount(ID3D12Device* device);
+
 diff --git a/FrameGenNGEngine/hooks/D3D12_Hooks.cpp b/FrameGenNGEngine/hooks/D3D12_Hooks.cpp
 index 1927ade..fb43d8d 100644
 --- a/FrameGenNGEngine/hooks/D3D12_Hooks.cpp
@@ -526,7 +950,7 @@ index c9a5989..2ea8958 100644
  
 +    const bool dlssMask = *upscalerIt == "dlss";
 +    const auto mask = settingsJson.find(dlssMask ? "BeamNGFrameGenerationDLSSUIMask" : "BeamNGFrameGenerationUIMask");
-+    const bool useMask = mask != settingsJson.end() && mask->is_boolean() ? mask->get<bool>() : !dlssMask;
++    const bool useMask = mask != settingsJson.end() && mask->is_boolean() ? mask->get<bool>() : true;
 +    if (BeamUiMask::enabled.exchange(useMask) != useMask)
 +        LOG_INFO("BeamNG UI mask enabled={}",useMask);
      bool enabled = enabledIt->get<bool>();
@@ -797,23 +1221,27 @@ index 2bdeb71..a639a7a 100644
      if (auto info = FindTemplate(descriptorUpdateTemplate))
      {
 diff --git a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp
-index e7cfc79..3e2f5d2 100644
+index e7cfc79..8c4e24e 100644
 --- a/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp
 +++ b/FrameGenNGEngine/inputs/FG/Upscaler_Inputs_Dx12.cpp
-@@ -130,11 +130,18 @@ void UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSD
+@@ -130,11 +130,22 @@ void UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSD
              config->MVResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
          auto depthState = static_cast<D3D12_RESOURCE_STATES>(
              config->DepthResourceBarrier.value_or(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
 -        if (nativeFsrDispatch != nullptr && State::Instance().activeFgOutput == FGOutput::FSRFG)
-+        // Observe BeamNG's UI composite on the actual graphics list. DLSS
-+        // has no FidelityFX dispatch descriptor, even with HUD tagging enabled.
++        // Register BeamNG's DX12 draw tracking on the actual upscaler list.
++        // This only observes graphics bindings. No FFX inputs are used by XeFG or DLSSG.
 +        const auto output = State::Instance().activeFgOutput;
 +        const bool nativeFsr = nativeFsrDispatch != nullptr && output == FGOutput::FSRFG;
-+        if (InCmdList && (nativeFsr || output == FGOutput::DLSSG))
++        if (InCmdList && (nativeFsr || output == FGOutput::DLSSG || output == FGOutput::XeFG))
          {
              ResTrack_Dx12::TrackFsrGraphics(InCmdList);
              if (fg->FrameCount() % 120 == 0)
++            {
++                if (output == FGOutput::XeFG)
++                    LOG_DEBUG("XeFG UI tracking frame={} listType={}",fg->FrameCount(),int(InCmdList->GetType()));
                  ReportFsrCommandPath(InCmdList);
++            }
 +        }
 +        if (nativeFsr)
 +        {
@@ -839,17 +1267,18 @@ index 0000000..41e438f
 +}
 +}
 diff --git a/FrameGenNGEngine/resource_tracking/ResTrack_dx12.cpp b/FrameGenNGEngine/resource_tracking/ResTrack_dx12.cpp
-index 04b9ba2..e3631f2 100644
+index 04b9ba2..410f72c 100644
 --- a/FrameGenNGEngine/resource_tracking/ResTrack_dx12.cpp
 +++ b/FrameGenNGEngine/resource_tracking/ResTrack_dx12.cpp
-@@ -1,4 +1,6 @@
+@@ -1,4 +1,7 @@
  #include "pch.h"
 +#include <misc/BeamUiMask.h>
 +#include <framegen/dlssg/DLSSG_Dx12.h>
++#include <framegen/xefg/XeFG_Dx12.h>
  #include "ResTrack_dx12.h"
  #include <misc/BeamNGHdrBridge.h>
  #include <framegen/IFGFeature_Dx12.h>
-@@ -247,7 +249,7 @@ bool ResTrack_Dx12::CheckResource(ID3D12Resource* resource, ResourceInfo* outInf
+@@ -247,7 +250,7 @@ bool ResTrack_Dx12::CheckResource(ID3D12Resource* resource, ResourceInfo* outInf
          resDesc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS || resDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
          resDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || resDesc.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
          resDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -858,7 +1287,7 @@ index 04b9ba2..e3631f2 100644
          resDesc.Width >= 640 && resDesc.Height >= 360 && resDesc.Width > resDesc.Height;
      if (!trackUiView && (resDesc.Height != height || resDesc.Width != width))
      {
-@@ -1656,8 +1658,9 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
+@@ -1656,8 +1659,9 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
      if (Hudfix_Dx12::SkipHudlessChecks())
          return true;
  
@@ -869,26 +1298,28 @@ index 04b9ba2..e3631f2 100644
          CountUiStage(UiStage::Bound);
          // BeamNG uiComposite uses a full-display premultiplied browser texture at t0.
          // Never treat arbitrary same-size postprocessing resources as UI.
-@@ -1738,7 +1741,11 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
+@@ -1738,7 +1742,13 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
              display.Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
              target.format == display.Format && target.width == display.Width &&
              target.height == display.Height && target.state == D3D12_RESOURCE_STATE_RENDER_TARGET;
 -        if (!fullSize && !((intermediate || sdrTarget) && findPixelTexture(0, ui, true)))
-+        // HDR10 DLSS can blend a scaled CEF texture into a full-size RGB10 target.
-+        const bool dlssHdrTarget = State::Instance().activeFgOutput == FGOutput::DLSSG &&
++        // Both HDR10 providers can blend a scaled CEF texture into a full-size RGB10 target.
++        const bool splitProvider = State::Instance().activeFgOutput == FGOutput::DLSSG ||
++            State::Instance().activeFgOutput == FGOutput::XeFG;
++        const bool providerHdrTarget = splitProvider &&
 +            hasTarget && BeamNGHdrBridge::IsActive() && display.Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
 +            target.format == display.Format && target.width == display.Width && target.height == display.Height;
-+        if (!fullSize && !((intermediate || sdrTarget || dlssHdrTarget) && findPixelTexture(0, ui, true)))
++        if (!fullSize && !((intermediate || sdrTarget || providerHdrTarget) && findPixelTexture(0, ui, true)))
              return false;
          CountUiStage(UiStage::Browser);
          if (!hasTarget && !BeamNGHdrBridge::IsActive())
-@@ -1780,6 +1787,55 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
+@@ -1780,6 +1790,30 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
              return fg->SetResource(&copy);
          };
  
-+        if (State::Instance().activeFgOutput == FGOutput::DLSSG)
++        if (splitProvider)
 +        {
-+            if ((!sdrTarget && !dlssHdrTarget && !intermediate) ||
++            if ((!sdrTarget && !providerHdrTarget && !intermediate) ||
 +                Hudfix_Dx12::ActiveUpscaleFrame() <= Hudfix_Dx12::ActivePresentFrame() ||
 +                (ui.format != DXGI_FORMAT_B8G8R8A8_UNORM && ui.format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB))
 +                return false;
@@ -899,46 +1330,21 @@ index 04b9ba2..e3631f2 100644
 +            if (color.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || color.Format != target.format ||
 +                color.SampleDesc.Count != 1 || color.MipLevels != 1 || color.DepthOrArraySize != 1 ||
 +                color.Width != display.Width || color.Height != display.Height) return false;
-+            auto* dlss = dynamic_cast<DLSSG_Dx12*>(fg);
-+            if (!dlss || !dlss->CaptureBeamUi(commandList,ui.buffer,scene.buffer,sdrTarget,display.Format))
-+                return false;
++            bool captured=false;
++            if (auto* dlss=dynamic_cast<DLSSG_Dx12*>(fg))
++                captured=dlss->CaptureBeamUi(commandList,ui.buffer,scene.buffer,sdrTarget,display.Format);
++            else if (auto* xe=dynamic_cast<XeFG_Dx12*>(fg))
++                captured=xe->CaptureBeamUi(commandList,ui.buffer,scene.buffer,sdrTarget,display.Format);
++            if (!captured) return false;
 +            CountUiStage(UiStage::Scene);
 +            CountUiStage(UiStage::Mask);
 +            return true;
 +        }
-+        // Native providers accept a HUD-less frame. The scaled browser
-+        // is not a full-resolution UI texture and must never be tagged as one.
-+        if (State::Instance().activeFgOutput != FGOutput::FSRFG)
-+        {
-+            if (Hudfix_Dx12::ActiveUpscaleFrame() <= Hudfix_Dx12::ActivePresentFrame() ||
-+                !hasTarget || target.format != display.Format || target.width != display.Width ||
-+                target.height != display.Height || fg->IsUsingHudless(index))
-+                return false;
-+            ResourceInfo snapshot {};
-+            if (sdrTarget)
-+            {
-+                if (ui.format != DXGI_FORMAT_B8G8R8A8_UNORM && ui.format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
-+                    return false;
-+                snapshot = target;
-+            }
-+            else if (!findPixelTexture(1, snapshot) || snapshot.buffer == ui.buffer ||
-+                     snapshot.format != display.Format || snapshot.width != display.Width ||
-+                     snapshot.height != display.Height)
-+                return false;
-+            const auto color = snapshot.buffer->GetDesc();
-+            if (color.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || color.Format != display.Format ||
-+                color.SampleDesc.Count != 1 || color.MipLevels != 1 || color.DepthOrArraySize != 1 ||
-+                color.Width != display.Width || color.Height != display.Height) return false;
-+            const bool tagged = capture(FG_ResourceType::HudlessColor, snapshot);
-+            if (tagged) CountUiStage(UiStage::Scene);
-+            if (frame % 120 == 0) LOG_DEBUG("BeamNG native UI mask tagged={} slot={} format={} browser={}x{}",
-+                tagged, index, static_cast<int>(color.Format), ui.width, ui.height);
-+            return tagged;
-+        }
++        if (State::Instance().activeFgOutput!=FGOutput::FSRFG) return false;
          // Save both inputs before BeamNG blends CEF. CopyResource restores
          // their original states before the recorded draw executes.
          if (sdrTarget)
-@@ -1806,7 +1862,7 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
+@@ -1806,7 +1840,7 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
          }
          ResourceInfo scene {};
          // BeamNG 0.41 composites the scaled browser before the final FP16 to RGB10 blit.
@@ -947,7 +1353,7 @@ index 04b9ba2..e3631f2 100644
          if (intermediate)
          {
              if (ui.format != DXGI_FORMAT_B8G8R8A8_UNORM || !findPixelTexture(1, scene) ||
-@@ -1817,6 +1873,16 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
+@@ -1817,6 +1851,16 @@ bool ResTrack_Dx12::ProcessGraphicsBindings(ID3D12GraphicsCommandList* commandLi
              if (!capture(FG_ResourceType::UIColor, ui))
                  return false;
              CountUiStage(UiStage::Mask);
@@ -964,7 +1370,7 @@ index 04b9ba2..e3631f2 100644
              return true;
          }
          const bool matchingTarget = hasTarget && target.width == display.Width &&
-@@ -1935,7 +2001,7 @@ bool ResTrack_Dx12::ProcessComputeBindings(ID3D12GraphicsCommandList* commandLis
+@@ -1935,7 +1979,7 @@ bool ResTrack_Dx12::ProcessComputeBindings(ID3D12GraphicsCommandList* commandLis
  void ResTrack_Dx12::hkSetGraphicsRootDescriptorTable(ID3D12GraphicsCommandList* This, UINT RootParameterIndex,
                                                       D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
  {
@@ -973,7 +1379,7 @@ index 04b9ba2..e3631f2 100644
          ObserveUiPath<UiStage::Table>();
      bool persistentBinding = false;
      if (This != MenuOverlayDx::MenuCommandList() && !Hudfix_Dx12::SkipHudlessChecks())
-@@ -2379,9 +2445,9 @@ void ResTrack_Dx12::hkClearState(ID3D12GraphicsCommandList* This, ID3D12Pipeline
+@@ -2379,9 +2423,9 @@ void ResTrack_Dx12::hkClearState(ID3D12GraphicsCommandList* This, ID3D12Pipeline
  void ResTrack_Dx12::hkDrawInstanced(ID3D12GraphicsCommandList* This, UINT VertexCountPerInstance, UINT InstanceCount,
                                      UINT StartVertexLocation, UINT StartInstanceLocation)
  {
@@ -985,7 +1391,7 @@ index 04b9ba2..e3631f2 100644
      {
  
          if (VertexCountPerInstance >= 3 && VertexCountPerInstance <= 12 && InstanceCount == 1 && This != MenuOverlayDx::MenuCommandList())
-@@ -2520,9 +2586,9 @@ void ResTrack_Dx12::hkDrawIndexedInstanced(ID3D12GraphicsCommandList* This, UINT
+@@ -2520,9 +2564,9 @@ void ResTrack_Dx12::hkDrawIndexedInstanced(ID3D12GraphicsCommandList* This, UINT
  {
      // Snapshot the bound scene before the indexed UI pass. The original draw
      // must run exactly once even when no eligible target was found.
@@ -997,7 +1403,7 @@ index 04b9ba2..e3631f2 100644
      {
  
          if (IndexCountPerInstance >= 3 && IndexCountPerInstance <= 12 && InstanceCount == 1 && This != MenuOverlayDx::MenuCommandList())
-@@ -2778,7 +2844,7 @@ void ReportFsrCommandPath(ID3D12GraphicsCommandList* list)
+@@ -2778,7 +2822,7 @@ void ReportFsrCommandPath(ID3D12GraphicsCommandList* list)
  {
      if (!list) return;
      auto** methods = *reinterpret_cast<void***>(list);
@@ -1006,7 +1412,7 @@ index 04b9ba2..e3631f2 100644
                static_cast<unsigned>(list->GetType()), probeDraw.load() != nullptr,
                methods[12] == probeDraw.load(), methods[13] == probeIndexed.load(),
                methods[32] == probeTable.load());
-@@ -2854,7 +2920,7 @@ void ResTrack_Dx12::TrackFsrGraphics(ID3D12GraphicsCommandList* list)
+@@ -2854,7 +2898,7 @@ void ResTrack_Dx12::TrackFsrGraphics(ID3D12GraphicsCommandList* list)
      probeIndexed.store(methods[13]);
      probeTable.store(methods[32]);
      _bindingTrackingEnabled.store(true, std::memory_order_release);
@@ -1015,7 +1421,7 @@ index 04b9ba2..e3631f2 100644
  }
  
  void ResTrack_Dx12::HookCommandList(ID3D12Device* InDevice)
-@@ -2879,7 +2945,7 @@ void ResTrack_Dx12::HookCommandList(ID3D12Device* InDevice)
+@@ -2879,7 +2923,7 @@ void ResTrack_Dx12::HookCommandList(ID3D12Device* InDevice)
              PVOID* pVTable = *(PVOID**) realCL;
              const bool persistentBindings = Config::Instance()->FGHudfixPersistentBindings.value_or_default();
  
@@ -1024,7 +1430,7 @@ index 04b9ba2..e3631f2 100644
                  State::Instance().activeFgInput == FGInput::Upscaler)
              {
                  auto** startup = *reinterpret_cast<void***>(commandList);
-@@ -3253,7 +3319,7 @@ void ResTrack_Dx12::ClearPossibleHudless()
+@@ -3253,7 +3297,7 @@ void ResTrack_Dx12::ClearPossibleHudless()
  {
      LOG_DEBUG("");
  
@@ -1035,10 +1441,10 @@ index 04b9ba2..e3631f2 100644
  
 diff --git a/FrameGenNGEngine/wrapped/BeamDlssOutput.h b/FrameGenNGEngine/wrapped/BeamDlssOutput.h
 new file mode 100644
-index 0000000..a9860d8
+index 0000000..6f48961
 --- /dev/null
 +++ b/FrameGenNGEngine/wrapped/BeamDlssOutput.h
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,159 @@
 +#pragma once
 +#include "BeamPqOutput.h"
 +#include <framegen/dlssg/DlssHud.h>
@@ -1072,7 +1478,7 @@ index 0000000..a9860d8
 +Texture2D<float4> hud : register(t0);
 +float4 PSMain(float4 pos:SV_Position):SV_Target {
 +    float4 pixel=hud.Load(int3(int2(pos.xy),0));
-+    clip(pixel.a-0.5);
++    clip(pixel.a-0.001);
 +    return pixel;
 +}
 +)";
@@ -1113,7 +1519,15 @@ index 0000000..a9860d8
 +        p.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
 +        p.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
 +        p.RasterizerState.DepthClipEnable=TRUE;
-+        p.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_RED |
++        auto& blend=p.BlendState.RenderTarget[0];
++        blend.BlendEnable=TRUE;
++        blend.SrcBlend=D3D12_BLEND_ONE;
++        blend.DestBlend=D3D12_BLEND_INV_SRC_ALPHA;
++        blend.BlendOp=D3D12_BLEND_OP_ADD;
++        blend.SrcBlendAlpha=D3D12_BLEND_ONE;
++        blend.DestBlendAlpha=D3D12_BLEND_ZERO;
++        blend.BlendOpAlpha=D3D12_BLEND_OP_ADD;
++        blend.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_RED |
 +            D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
 +        p.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 +        p.NumRenderTargets=1;
@@ -1141,8 +1555,14 @@ index 0000000..a9860d8
 +    HRESULT Draw(ID3D12Resource* target, const std::shared_ptr<DlssHud::Image>& image)
 +    {
 +        if(!pipeline || broken) return S_FALSE;
++        if (image->separated)
++        {
++            const auto done=image->ready->GetCompletedValue();
++            if (done==UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
++            if (done<image->value) return S_FALSE;
++        }
 +        const auto out=target->GetDesc(), src=image->texture->GetDesc();
-+        if(out.Format!=format || src.Format!=format || out.Width!=src.Width || out.Height!=src.Height ||
++        if(out.Format!=format || image->format!=format || src.Format!=DXGI_FORMAT_R8G8B8A8_UNORM || out.Width!=src.Width || out.Height!=src.Height ||
 +           out.SampleDesc.Count!=1 || !(out.Flags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return S_FALSE;
 +        Slot* freeSlot=nullptr;
 +        for(auto& entry:slots) if(!entry.image) {freeSlot=&entry; break;}
@@ -1167,7 +1587,7 @@ index 0000000..a9860d8
 +        cmd->RSSetScissorRects(1,&rect);
 +        cmd->OMSetRenderTargets(1,&dst,FALSE,nullptr);
 +        cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-+        cmd->DrawInstanced(3,1,0,0);
++        if (image->separated) cmd->DrawInstanced(3,1,0,0);
 +        std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);
 +        cmd->ResourceBarrier(1,&barrier);
 +        HUD_TRY(cmd->Close());
@@ -1185,7 +1605,7 @@ index 0000000..a9860d8
 +    }
 +};
 diff --git a/FrameGenNGEngine/wrapped/wrapped_swapchain.cpp b/FrameGenNGEngine/wrapped/wrapped_swapchain.cpp
-index a0bebf6..27bc11b 100644
+index a0bebf6..d880284 100644
 --- a/FrameGenNGEngine/wrapped/wrapped_swapchain.cpp
 +++ b/FrameGenNGEngine/wrapped/wrapped_swapchain.cpp
 @@ -1,6 +1,8 @@
@@ -1213,12 +1633,13 @@ index a0bebf6..27bc11b 100644
      if (_pqOutput && !_pqOutput->Drain())
          return DXGI_ERROR_WAS_STILL_DRAWING;
      if (_pqOutput && format == DXGI_FORMAT_UNKNOWN)
-@@ -830,9 +834,58 @@ HRESULT WrappedIDXGISwapChain4::ResizeProviderOutput(DXGI_FORMAT format, Resize
+@@ -830,9 +834,61 @@ HRESULT WrappedIDXGISwapChain4::ResizeProviderOutput(DXGI_FORMAT format, Resize
      return hr;
  }
  
 +void WrappedIDXGISwapChain4::ResetDlssOutput()
 +{
++    if (_dlssOutput) DlssHud::Clear();
 +    if (_dlssOutput && !_dlssOutput->Drain())
 +    {
 +        LOG_ERROR("DLSS HUD output fence timed out at resize or shutdown");
@@ -1233,7 +1654,7 @@ index a0bebf6..27bc11b 100644
 +    if (_dlssOutput) _dlssOutput->Collect();
 +    const auto& state=State::Instance();
 +    if (!_real3 || !_device || !_handle || _uwp || _ownsBeamNgHdrBridgeState || _dlssOutputFailed ||
-+        state.isShuttingDown || state.activeFgOutput!=FGOutput::DLSSG || !BeamUiMask::enabled.load() ||
++        state.isShuttingDown || state.activeFgOutput!=FGOutput::DLSSG ||
 +        !state.currentFGSwapchain || state.currentFGSwapchain==this || state.currentWrappedSwapchain!=this) return;
 +    auto image=DlssHud::Latest(_handle);
 +    if (!image)
@@ -1248,7 +1669,7 @@ index a0bebf6..27bc11b 100644
 +                      : _real3->GetBuffer(index,IID_PPV_ARGS(&target));
 +    if (FAILED(hr) || !target) return;
 +    auto fmt=target->GetDesc().Format;
-+    if (image->texture->GetDesc().Format!=fmt) return;
++    if (image->format!=fmt) return;
 +    if (!_dlssOutput)
 +    {
 +        _dlssOutput=std::make_unique<BeamDlssOutput>();
@@ -1256,6 +1677,8 @@ index a0bebf6..27bc11b 100644
 +        LOG_INFO("DLSS HUD inner chain={} format={} init={:X}",_id,int(fmt),(UINT)hr);
 +    }
 +    if (SUCCEEDED(hr)) hr=_dlssOutput->Draw(target.Get(),image);
++    if (hr==S_OK) DlssHud::Confirm(*image);
++    else DlssHud::Clear();
 +    if (hr==S_FALSE && image->frame%120==0)
 +        LOG_DEBUG("DLSS HUD output skipped source={} format={} flags={}",image->frame,int(fmt),UINT(target->GetDesc().Flags));
 +    if (FAILED(hr))

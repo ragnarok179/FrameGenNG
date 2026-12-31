@@ -1,0 +1,96 @@
+diff --git a/FrameGenNGEngine/inputs/XeSS_Dx12.cpp b/FrameGenNGEngine/inputs/XeSS_Dx12.cpp
+--- a/FrameGenNGEngine/inputs/XeSS_Dx12.cpp
++++ b/FrameGenNGEngine/inputs/XeSS_Dx12.cpp
+@@ -5,7 +5,7 @@
+ #include "FG/Upscaler_Inputs_Dx12.h"
+ 
+ #include <proxies/XeSS_Proxy.h>
+-#include <upscalers/FeatureProvider_Dx12.h>
++#include <upscalers/xess/XeSSFeature_Dx12.h>
+ #include "menu/menu_overlay_dx.h"
+ 
+ static UINT64 _handleCounter = 13370000;
+@@ -88,9 +88,13 @@
+         break;
+     }
+ 
++    // Native XeSS contexts must not change the global backend used by later NGX requests.
+     std::unique_ptr<IFeature_Dx12> feature;
+-    if (!FeatureProvider_Dx12::GetFeature(Upscaler::XeSS, IFeature::GetNextHandleId(), params, &feature) ||
+-        feature == nullptr || !feature->Init(_d3d12Device, commandList, params))
++    {
++        ScopedSkipHeapCapture skipHeapCapture {};
++        feature = std::make_unique<XeSSFeatureDx12>(IFeature::GetNextHandleId(), params);
++    }
++    if (!feature->ModuleLoaded() || !feature->Init(_d3d12Device, commandList, params))
+         return false;
+ 
+     _dx12Contexts[handle] = std::move(feature);
+diff --git a/FrameGenNGEngine/inputs/NVNGX_DLSS_Dx12.cpp b/FrameGenNGEngine/inputs/NVNGX_DLSS_Dx12.cpp
+--- a/FrameGenNGEngine/inputs/NVNGX_DLSS_Dx12.cpp
++++ b/FrameGenNGEngine/inputs/NVNGX_DLSS_Dx12.cpp
+@@ -630,6 +630,10 @@
+     Upscaler upscaler = Upscaler::XeSS; // Default
+ 
+     auto primaryGpu = IdentifyGpu::getPrimaryGpu();
++
++    // BeamNG calls NGX for DLSS even after a live switch from another upscaler.
++    if (primaryGpu.dlssCapable && State::Instance().NVNGX_DLSS_Path.has_value())
++        return Upscaler::DLSS;
+ 
+     if (NVNGXProxy::IsDx12Inited() && primaryGpu.dlssCapable)
+         upscaler = Upscaler::DLSS;
+diff --git a/FrameGenNGEngine/hooks/FG_Hooks.cpp b/FrameGenNGEngine/hooks/FG_Hooks.cpp
+--- a/FrameGenNGEngine/hooks/FG_Hooks.cpp
++++ b/FrameGenNGEngine/hooks/FG_Hooks.cpp
+@@ -490,6 +490,12 @@
+     beamNGStartupUpscaler = settings->upscaler;
+     const auto profile = GetBeamNGFrameGenerationProfile(settings->upscaler);
+     auto* config = Config::Instance();
++
++    // Only the startup provider supplies FG inputs. Other upscalers stay native until restart.
++    if (profile.output != FGOutput::XeFG)
++        config->EnableXeSSInputs.set_volatile_value(false);
++    if (profile.output != FGOutput::DLSSG)
++        config->EnableDlssInputs.set_volatile_value(false);
+ 
+     const bool wantNative = profile.output == FGOutput::FSRFG || profile.output == FGOutput::NoFG ||
+                             !BeamNGHdrBridge::IsEnabled();
+diff --git a/FrameGenNGEngine/hooks/Vulkan_Hooks.cpp b/FrameGenNGEngine/hooks/Vulkan_Hooks.cpp
+--- a/FrameGenNGEngine/hooks/Vulkan_Hooks.cpp
++++ b/FrameGenNGEngine/hooks/Vulkan_Hooks.cpp
+@@ -1363,6 +1363,8 @@
+                  magic_enum::enum_name(state.activeFgOutput));
+ 
+         Config::Instance()->FGEnabled.set_volatile_value(false);
++        Config::Instance()->EnableXeSSInputs.set_volatile_value(false);
++        Config::Instance()->EnableDlssInputs.set_volatile_value(false);
+         state.activeFgInput = FGInput::NoFG;
+         state.activeFgOutput = FGOutput::NoFG;
+         state.activeFgNvngx = FGNvngxReplacement::None;
+diff --git a/FrameGenNGEngine/inputs/FfxApi_Dx12.cpp b/FrameGenNGEngine/inputs/FfxApi_Dx12.cpp
+--- a/FrameGenNGEngine/inputs/FfxApi_Dx12.cpp
++++ b/FrameGenNGEngine/inputs/FfxApi_Dx12.cpp
+@@ -336,6 +336,9 @@
+         LOG_INFO("dispatchDesc == nullptr, desc type: {:X}", desc->type);
+         return FfxApiProxy::D3D12_Dispatch(context, desc);
+     }
++
++    if (State::Instance().activeFgOutput != FGOutput::FSRFG)
++        return FfxApiProxy::D3D12_Dispatch(context, desc);
+ 
+     if (dispatchDesc->commandList == nullptr)
+         return FfxApiProxy::D3D12_Dispatch(context, desc);
+diff --git a/FrameGenNGEngine/inputs/FfxApiExe_Dx12.cpp b/FrameGenNGEngine/inputs/FfxApiExe_Dx12.cpp
+--- a/FrameGenNGEngine/inputs/FfxApiExe_Dx12.cpp
++++ b/FrameGenNGEngine/inputs/FfxApiExe_Dx12.cpp
+@@ -327,6 +327,9 @@
+         LOG_INFO("dispatchDesc == nullptr, desc type: {:X}", desc->type);
+         return _D3D12_Dispatch(context, desc);
+     }
++
++    if (State::Instance().activeFgOutput != FGOutput::FSRFG)
++        return _D3D12_Dispatch(context, desc);
+ 
+     if (dispatchDesc->commandList == nullptr)
+         return FFX_API_RETURN_ERROR_PARAMETER;

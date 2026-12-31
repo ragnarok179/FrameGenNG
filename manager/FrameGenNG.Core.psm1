@@ -125,7 +125,6 @@ function Get-FrameGenNGGameStrings {
     $strings = @{
         en = @{
             UiMask = "UI mask (recommended)"
-            UiMaskDlss = "UI mask (Not recommended for DLSS)"
             Heading = 'Frame Generation'
             Enabled = 'Enable Frame Generation'
             EnabledTooltip = 'Inserts generated frames between frames rendered by the game.'
@@ -135,7 +134,6 @@ function Get-FrameGenNGGameStrings {
         }
         fr = @{
             UiMask = "Masque de l’interface (recommandé)"
-            UiMaskDlss = "Masque de l’interface (Non recommandé pour le DLSS)"
             Heading = "Génération d’images"
             Enabled = "Activer la génération d’images"
             EnabledTooltip = "Insère des images générées entre les images rendues par le jeu."
@@ -145,7 +143,6 @@ function Get-FrameGenNGGameStrings {
         }
         de = @{
             UiMask = "UI-Maske (empfohlen)"
-            UiMaskDlss = "UI-Maske (für DLSS nicht empfohlen)"
             Heading = 'Frame-Generierung'
             Enabled = 'Frame-Generierung aktivieren'
             EnabledTooltip = 'Fügt generierte Bilder zwischen den vom Spiel gerenderten Bildern ein.'
@@ -155,7 +152,6 @@ function Get-FrameGenNGGameStrings {
         }
         es = @{
             UiMask = "Máscara de interfaz (recomendada)"
-            UiMaskDlss = "Máscara de interfaz (no recomendada para DLSS)"
             Heading = 'Generación de fotogramas'
             Enabled = 'Activar generación de fotogramas'
             EnabledTooltip = 'Inserta fotogramas generados entre los fotogramas renderizados por el juego.'
@@ -165,7 +161,6 @@ function Get-FrameGenNGGameStrings {
         }
         it = @{
             UiMask = "Maschera interfaccia (consigliata)"
-            UiMaskDlss = "Maschera interfaccia (non consigliata per DLSS)"
             Heading = 'Generazione fotogrammi'
             Enabled = 'Attiva generazione fotogrammi'
             EnabledTooltip = 'Inserisce fotogrammi generati tra quelli renderizzati dal gioco.'
@@ -175,7 +170,6 @@ function Get-FrameGenNGGameStrings {
         }
         pt = @{
             UiMask = "Máscara da interface (recomendada)"
-            UiMaskDlss = "Máscara da interface (não recomendada para DLSS)"
             Heading = 'Geração de quadros'
             Enabled = 'Ativar geração de quadros'
             EnabledTooltip = 'Insere quadros gerados entre os quadros renderizados pelo jogo.'
@@ -185,7 +179,6 @@ function Get-FrameGenNGGameStrings {
         }
         pl = @{
             UiMask = "Maska interfejsu (zalecane)"
-            UiMaskDlss = "Maska interfejsu (niezalecana dla DLSS)"
             Heading = 'Generowanie klatek'
             Enabled = 'Włącz generowanie klatek'
             EnabledTooltip = 'Wstawia wygenerowane klatki pomiędzy klatki renderowane przez grę.'
@@ -195,7 +188,6 @@ function Get-FrameGenNGGameStrings {
         }
         ru = @{
             UiMask = "Маска интерфейса (рекомендуется)"
-            UiMaskDlss = "Маска интерфейса (не рекомендуется для DLSS)"
             Heading = 'Генерация кадров'
             Enabled = 'Включить генерацию кадров'
             EnabledTooltip = 'Вставляет сгенерированные кадры между кадрами, отрисованными игрой.'
@@ -205,7 +197,6 @@ function Get-FrameGenNGGameStrings {
         }
         zh = @{
             UiMask = "界面遮罩（推荐）"
-            UiMaskDlss = "界面遮罩（不推荐用于 DLSS）"
             Heading = '帧生成'
             Enabled = '启用帧生成'
             EnabledTooltip = '在游戏渲染的帧之间插入生成帧。'
@@ -215,7 +206,6 @@ function Get-FrameGenNGGameStrings {
         }
         ja = @{
             UiMask = "UI マスク（推奨）"
-            UiMaskDlss = "UI マスク（DLSS では非推奨）"
             Heading = 'フレーム生成'
             Enabled = 'フレーム生成を有効にする'
             EnabledTooltip = 'ゲームがレンダリングしたフレームの間に生成フレームを挿入します。'
@@ -225,7 +215,6 @@ function Get-FrameGenNGGameStrings {
         }
         ko = @{
             UiMask = "UI 마스크 (권장)"
-            UiMaskDlss = "UI 마스크 (DLSS 사용 시 권장하지 않음)"
             Heading = '프레임 생성'
             Enabled = '프레임 생성 활성화'
             EnabledTooltip = '게임에서 렌더링한 프레임 사이에 생성된 프레임을 삽입합니다.'
@@ -530,14 +519,17 @@ function Get-DirectoryFileRecords {
 function Test-InstalledDirectoryFiles {
     param(
         [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)]$InstalledFiles
+        [Parameter(Mandatory)]$InstalledFiles,
+        [string[]]$SeparateFiles = @()
     )
 
     $expectedFiles = @($InstalledFiles | Where-Object {
         -not (Test-MutableRuntimeFile -RelativePath ([string]$_.relativePath))
     })
+    # NativeRTX adds its plugin after the directory snapshot. Its own target verifies it.
     $currentFiles = @(Get-DirectoryFileRecords -Path $Path | Where-Object {
-        -not (Test-MutableRuntimeFile -RelativePath ([string]$_.relativePath))
+        (Join-Path $Path $_.relativePath) -notin $SeparateFiles -and
+            -not (Test-MutableRuntimeFile -RelativePath ([string]$_.relativePath))
     })
     if ($currentFiles.Count -ne $expectedFiles.Count) {
         return $false
@@ -559,29 +551,34 @@ function Test-InstalledDirectoryFiles {
     return $true
 }
 
-function Test-InstalledDirectoryContainsExpectedFiles {
-    param(
-        [Parameter(Mandatory)][string]$Path,
-        [Parameter(Mandatory)]$InstalledFiles
-    )
+# Only remove files that are still ours. A missing dependency must not strand
+# the rest of the directory, and a replacement belongs to the game or another mod.
+function Remove-TrackedDirectoryFiles {
+    param([string]$Path, $InstalledFiles)
 
-    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
-    $currentHashes = [System.Collections.Generic.Dictionary[string, string]]::new(
-        [System.StringComparer]::OrdinalIgnoreCase
-    )
-    foreach ($file in @(Get-DirectoryFileRecords -Path $Path)) {
-        $currentHashes[[string]$file.relativePath] = [string]$file.sha256
+    $expected = @{}
+    foreach ($entry in $InstalledFiles) {
+        $expected[[string]$entry.relativePath] = [string]$entry.sha256
     }
-    foreach ($file in @($InstalledFiles | Where-Object {
-        -not (Test-MutableRuntimeFile -RelativePath ([string]$_.relativePath))
-    })) {
-        $relativePath = [string]$file.relativePath
-        if (-not $currentHashes.ContainsKey($relativePath) -or
-            $currentHashes[$relativePath] -ne [string]$file.sha256) {
-            return $false
+    foreach ($entry in @(Get-DirectoryFileRecords -Path $Path)) {
+        if ($expected[$entry.relativePath] -eq $entry.sha256) {
+            Remove-Item -LiteralPath (Join-Path $Path $entry.relativePath) -Force
         }
     }
-    return $true
+    # The recovery copy already contains these transient backend logs.
+    $logs = Join-Path $Path 'logs'
+    if (Test-Path -LiteralPath $logs -PathType Container) {
+        Get-ChildItem -LiteralPath $logs -File -Force | Where-Object {
+            $_.Name -match '^backend_\d+\.jsonl$'
+        } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+    }
+    $folders = @(Get-ChildItem -LiteralPath $Path -Directory -Force -Recurse | Sort-Object FullName -Descending)
+    foreach ($folder in ($folders + @(Get-Item -LiteralPath $Path))) {
+        if (-not ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            -not (Get-ChildItem -LiteralPath $folder.FullName -Force | Select-Object -First 1)) {
+            [IO.Directory]::Delete($folder.FullName, $false)
+        }
+    }
 }
 
 function Get-IniSettings {
@@ -781,6 +778,11 @@ function Restore-TrackedTarget {
         }
         $isRecognizedFrameGenNGTarget = Test-TrackedTargetOwnedByFrameGenNG -Target $Target -Destination $destination
         if ($isGameTarget -and $changedOutsideFrameGenNG -and -not $isRecognizedFrameGenNGTarget) {
+            if ([bool]$Target.isDirectory -and -not [bool]$Target.existed -and
+                $Target.PSObject.Properties.Name -contains 'installedFiles' -and $null -ne $Target.installedFiles -and
+                (Test-Path -LiteralPath $destination -PathType Container)) {
+                Remove-TrackedDirectoryFiles -Path $destination -InstalledFiles $Target.installedFiles
+            }
             # A game update or another tool may have replaced this path. Keep the unknown file instead of
             # restoring an older backup or deleting a file that no longer belongs to FrameGenNG.
             return
@@ -841,11 +843,6 @@ function Test-TrackedTargetOwnedByFrameGenNG {
     if ($name.Equals('FGNGEngine.ini', [System.StringComparison]::OrdinalIgnoreCase)) {
         if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) { return $false }
         return (Get-Content -LiteralPath $Destination -TotalCount 1) -ceq '; FrameGenNG compatibility engine configuration.'
-    }
-    if ([bool]$Target.isDirectory -and
-        $Target.PSObject.Properties.Name -contains 'installedFiles' -and
-        $null -ne $Target.installedFiles) {
-        return Test-InstalledDirectoryContainsExpectedFiles -Path $Destination -InstalledFiles $Target.installedFiles
     }
     return $false
 }
@@ -944,7 +941,7 @@ function Get-GraphicsLayoutPatch {
             lua = ''; basic_interaction = $false
             search = @('label', 'caption', 'tooltip', 'setting', 'optionsSource', 'options')
         },
-        (New-FrameGenNGToggleItem -Label $text.UiMaskDlss -Tooltip $text.UiMaskDlss -Setting $script:SettingsDlssUiMaskKey -VisibleCondition 'FrameGenNGDlssMaskVisible'),
+        (New-FrameGenNGToggleItem -Label $text.UiMask -Tooltip $text.UiMask -Setting $script:SettingsDlssUiMaskKey -VisibleCondition 'FrameGenNGDlssMaskVisible'),
         (New-FrameGenNGToggleItem -Label $text.UiMask -Tooltip $text.UiMask -Setting $script:SettingsUiMaskKey -VisibleCondition 'FrameGenNGUiMaskVisible')
     )
 
@@ -1091,6 +1088,29 @@ function Restore-SettingState {
         Set-FrameGenNGJsonProperty -Object $Settings -Name $name -Value $State.value
     } else {
         Remove-FrameGenNGJsonProperty -Object $Settings -Name $name
+    }
+}
+
+# The renderer only reads file metadata at startup. The manager still verifies
+# full hashes on demand. Ignore logs, mutable settings and unrelated game files.
+function Get-FrameGenNGBinaryStamps {
+    param([string]$GameRoot, $Targets)
+    $bin = [IO.Path]::GetFullPath((Join-Path $GameRoot 'Bin64')).TrimEnd('\') + '\'
+    foreach ($target in $Targets) {
+        $destination = [string]$target.destination
+        if (-not $destination.StartsWith($bin, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $paths = if ($target.isDirectory) {
+            foreach ($entry in $target.installedFiles) { Join-Path $destination $entry.relativePath }
+        } else { $destination }
+        foreach ($path in $paths) {
+            if ($path -notmatch '\.(dll|asi)$') { continue }
+            $file = Get-Item -LiteralPath $path
+            [pscustomobject]@{
+                path = $file.FullName.Substring($bin.Length).Replace('\', '/')
+                bytes = $file.Length
+                modified = $file.LastWriteTimeUtc.ToFileTimeUtc()
+            }
+        }
     }
 }
 
@@ -1294,7 +1314,9 @@ function Install-FrameGenNG {
         )
         Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsEnabledKey -Value $false
         Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsUiMaskKey -Value $true
-        Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey -Value $false
+        if (-not (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey)) {
+            Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey -Value $true
+        }
         Set-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsMultiplierKey -Value 2
         Write-JsonFile -Value $settings -Path $settingsPath -Depth 100
         Clear-BeamNGShaderCache -UserRoot $userRoot
@@ -1309,6 +1331,7 @@ function Install-FrameGenNG {
             gpu = [string]$gpu.Gpu
             profile = [string]$gpu.Profile
             gameIdentity = $gameIdentity
+            startupBinaries = @(Get-FrameGenNGBinaryStamps -GameRoot $gameRootResolved -Targets $targets)
             gameUiSources = [pscustomobject][ordered]@{
                 layoutSha256 = Get-FileSha256 -Path $layoutSource
                 conditionsSha256 = Get-FileSha256 -Path $conditionsSource
@@ -1447,7 +1470,7 @@ function Reinstall-FrameGenNG {
     $settings = ConvertFrom-FrameGenNGJsonFile -Path $settingsPath
     $enabled = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsEnabledKey) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsEnabledKey) } else { $false }
     $uiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsUiMaskKey) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsUiMaskKey) } else { $true }
-    $dlssUiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey) } else { $false }
+    $dlssUiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsDlssUiMaskKey) } else { $true }
     $multiplier = if (Test-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsMultiplierKey) { [int](Get-FrameGenNGJsonProperty -Object $settings -Name $script:SettingsMultiplierKey) } else { 2 }
     New-FrameGenNGRestorePoint -UserRoot $userRoot -Reason 'before-reinstall' -GameRoot $gameRootResolved -LauncherIni $LauncherIni | Out-Null
     Uninstall-FrameGenNG -GameRoot $gameRootResolved -LauncherIni $LauncherIni -SkipRestorePoint | Out-Null
@@ -1481,6 +1504,7 @@ function Get-FrameGenNGStatus {
 
     $state = $stateRecord.state
     $runtimeConfigReference = Join-Path (Get-FrameGenNGPackageRoot) 'payload\Bin64\FrameGenNG.ini'
+    $separateFiles = @($state.targets | Where-Object { -not $_.isDirectory } | ForEach-Object { $_.destination })
     $checks = foreach ($target in @($state.targets)) {
         $destination = [string]$target.destination
         $exists = Test-Path -LiteralPath $destination
@@ -1498,7 +1522,7 @@ function Get-FrameGenNGStatus {
         } elseif ($isRuntimeConfig -and (Test-Path -LiteralPath $runtimeConfigReference -PathType Leaf)) {
             Test-IniSemanticMatch -Path $destination -ReferencePath $runtimeConfigReference
         } elseif ([bool]$target.isDirectory -and $hasInstalledFileRecords) {
-            Test-InstalledDirectoryFiles -Path $destination -InstalledFiles $target.installedFiles
+            Test-InstalledDirectoryFiles -Path $destination -InstalledFiles $target.installedFiles -SeparateFiles $separateFiles
         } else {
             $currentHash -eq [string]$target.installedSha256
         }

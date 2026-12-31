@@ -176,7 +176,7 @@ try {
             enabledExists = $enabledExists
             enabled = if ($enabledExists) { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationEnabled') } else { $false }
             uiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationUIMask') { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationUIMask') } else { $true }
-            dlssUiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationDLSSUIMask') { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationDLSSUIMask') } else { $false }
+            dlssUiMask = if (Test-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationDLSSUIMask') { [bool](Get-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationDLSSUIMask') } else { $true }
             multiplierExists = $multiplierExists
             multiplier = if ($multiplierExists) { [int](Get-FrameGenNGJsonProperty -Object $settings -Name 'BeamNGFrameGenerationMultiplier') } else { 2 }
         }
