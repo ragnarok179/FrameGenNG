@@ -9,7 +9,7 @@ FrameGenNG adds **Frame Generation** to **Options → Graphics** in BeamNG.drive
 | DLSS | NVIDIA DLSS-G | 2×, 3×, 4× | Yes | No | Yes | |
 | XeSS | Intel XeSS-FG | 2× | Yes | No | Yes | |
 | FSR 3 | AMD FSR Frame Generation | 2× | Yes | Yes | Yes | Experimental |
-| FSR 4 | AMD FSR Frame Generation | 2× | Yes | Yes | Yes | Experimental |
+| FSR 4 | AMD FSR Frame Generation | 2× | Yes | No | Yes | Experimental |
 
 - **DLSS** supports GeForce RTX 20–50 series and corresponding professional RTX models. RTX 20 and 30 use a compatibility layer. Start with **2×**, especially on RTX 40, where higher multipliers may cause uneven frame pacing.
 - **XeSS** requires a GPU and driver that support XeSS-FG. XeSS upscaling alone does not guarantee support.
@@ -18,7 +18,7 @@ FrameGenNG adds **Frame Generation** to **Options → Graphics** in BeamNG.drive
 ## Requirements
 
 - Windows 10 version 2004 or later, or Windows 11 (64-bit)
-- BeamNG.drive running in DirectX 12 or Vulkan (FSR Frame Generation only)
+- BeamNG.drive running in DirectX 12 or Vulkan (FSR 3 Frame Generation only)
 - An up-to-date GPU driver and enough free VRAM
 - Hardware-accelerated GPU scheduling enabled for DLSS-G
 
