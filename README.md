@@ -1,18 +1,24 @@
 # FrameGenNG
 
-FrameGenNG adds Frame Generation to **Options → Graphics** in BeamNG.drive. It uses the upscaler you select in the game and supports SDR and HDR on DirectX 12.
+FrameGenNG adds **Frame Generation** to **Options → Graphics** in BeamNG.drive. Your selected upscaler determines which Frame Generation technology is available.
 
-| BeamNG upscaler | Frame Generation | Multiplier | Hardware |
-| --- | --- | --- | --- |
-| DLSS | NVIDIA DLSS-G | 2×, 3×, 4× | GeForce RTX 20–50 series and corresponding professional RTX models |
-| XeSS | Intel XeSS-FG | 2× | GPUs and drivers that support XeSS-FG |
+## Compatibility
 
-RTX 20 and 30 series use a compatibility layer. Start with **2×**, especially on RTX 40 series, where higher multipliers may cause uneven frame pacing. XeSS upscaling alone does not guarantee XeSS-FG support.
+| BeamNG upscaler | Frame Generation | Multiplier | DX12 | Vulkan | HDR | Status |
+| --- | --- | --- | :---: | :---: | :---: | --- |
+| DLSS | NVIDIA DLSS-G | 2×, 3×, 4× | Yes | No | Yes | |
+| XeSS | Intel XeSS-FG | 2× | Yes | No | Yes | |
+| FSR 3 | AMD FSR Frame Generation | 2× | Yes | Yes | Yes | Experimental |
+| FSR 4 | AMD FSR Frame Generation | 2× | Yes | Yes | Yes | Experimental |
+
+- **DLSS** supports GeForce RTX 20–50 series and corresponding professional RTX models. RTX 20 and 30 use a compatibility layer. Start with **2×**, especially on RTX 40, where higher multipliers may cause uneven frame pacing.
+- **XeSS** requires a GPU and driver that support XeSS-FG. XeSS upscaling alone does not guarantee support.
+- **FSR** requires a GPU that supports FSR Frame Generation. Use FSR 3 or FSR 4 if available in BeamNG. **FSR 3 (Custom)** is unsupported. Some ghosting may remain around moving objects, wheels and shadows.
 
 ## Requirements
 
 - Windows 10 version 2004 or later, or Windows 11 (64-bit)
-- BeamNG.drive running in DirectX 12
+- BeamNG.drive running in DirectX 12 or Vulkan (FSR Frame Generation only)
 - An up-to-date GPU driver and enough free VRAM
 - Hardware-accelerated GPU scheduling enabled for DLSS-G
 
@@ -20,7 +26,9 @@ RTX 20 and 30 series use a compatibility layer. Start with **2×**, especially o
 
 Frame Generation inserts images between frames rendered by the game. With 2×, 60 FPS can reach 120 displayed FPS. With 3×, 30 FPS can reach 90. A low base rate still feels sluggish, even at 4×.
 
-In **Options → Graphics**, select **DLSS** or **XeSS**. **Restart BeamNG when switching between them.** Enable **Frame Generation** below the upscaling settings. It starts disabled on a fresh install and remembers your choice between launches.
+You can switch upscalers while playing. **Restart BeamNG to switch Frame Generation technologies.** Frame Generation pauses when you leave the upscaler selected at launch and can resume if you switch back.
+
+Frame Generation is off on a fresh install. Once enabled, **UI mask (recommended)** appears below the controls. It is on by default for all three technologies and helps keep the HUD and menus sharp. BeamNG remembers your choices between launches.
 
 BeamNG's FPS counter shows the base frame rate. On NVIDIA GPUs, press **Alt+R** to check displayed FPS and GPU usage in the NVIDIA App overlay. For steadier performance, cap your base FPS to keep GPU usage around 80–90%.
 
@@ -28,12 +36,12 @@ I still recommend a baseline of at least 30 fps while playing. The higher your b
 
 ## Quick installation
 
-1. Close BeamNG.drive.
+1. Close BeamNG.drive and download the ZIP from the [latest release](https://github.com/ragnarok179/FrameGenNG/releases/latest).
 2. Extract the `FrameGenNG` folder directly into the BeamNG root folder. (You can find it through Steam: Library → Right-click BeamNG.drive → Manage → Browse local files.)
 3. Open `FrameGenNG Manager.vbs`.
 4. Select **Install**.
-5. Start BeamNG in **DirectX 12** and open **Options → Graphics**.
-6. Select **DLSS** or **XeSS**, then enable **Frame Generation** below the upscaling settings. Restart BeamNG if you switch between DLSS and XeSS.
+5. Start BeamNG in **DirectX 12** or **Vulkan** and open **Options → Graphics**.
+6. Select a compatible upscaler from the table above. Restart BeamNG if prompted, then enable **Frame Generation** below the upscaling settings.
 
 BeamNG will warn about `dxgi.dll` and, on RTX 20/30, `d3d12.dll`. This is expected: these proxy libraries load the FrameGenNG graphics layer. Select **Cancel** in that warning if you do not want BeamNG to show it again.
 
@@ -55,7 +63,7 @@ Open **Diagnostics** to check your installation, enable advanced logging, reprod
 
 ## After a BeamNG update
 
-Close the game and select **Uninstall → Reinstall after BeamNG update**. This rebuilds the interface and HDR integration from the updated game files while keeping your Frame Generation settings.
+Close the game and select **Uninstall → Reinstall after BeamNG update**. This rebuilds the interface and HDR integration from the updated game files while keeping your Frame Generation settings. If the manager reports a conflicting DLL, leave the replacement file in place and check for a compatible FrameGenNG release.
 
 ## Automatic updates
 
