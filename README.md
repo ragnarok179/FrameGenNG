@@ -15,6 +15,9 @@ FrameGenNG adds **Frame Generation** to **Options → Graphics** in BeamNG.drive
 - **XeSS** requires a GPU and driver that support XeSS-FG. XeSS upscaling alone does not guarantee support.
 - **FSR** requires a GPU that supports FSR Frame Generation. Use FSR 3 or FSR 4 if available in BeamNG. **FSR 3 (Custom)** is unsupported. Some ghosting may remain around moving objects, wheels and shadows.
 
+Almost all NVIDIA RTX graphics cards have been officially tested.
+No AMD or Intel cards have been officially tested yet.
+
 ## Requirements
 
 - Windows 10 version 2004 or later, or Windows 11 (64-bit)
@@ -28,15 +31,13 @@ Frame Generation inserts images between frames rendered by the game. With 2×, 6
 
 You can switch upscalers while playing. **Restart BeamNG to switch Frame Generation technologies.** Frame Generation pauses when you leave the upscaler selected at launch and can resume if you switch back.
 
-Frame Generation is off on a fresh install. Once enabled, **UI mask (recommended)** appears below the controls. It is on by default for all three technologies and helps keep the HUD and menus sharp. BeamNG remembers your choices between launches.
-
 BeamNG's FPS counter shows the base frame rate. On NVIDIA GPUs, press **Alt+R** to check displayed FPS and GPU usage in the NVIDIA App overlay. For steadier performance, cap your base FPS to keep GPU usage around 80–90%.
 
 I still recommend a baseline of at least 30 fps while playing. The higher your base frame rate, the better the quality of the frame generation will be. If you are using a steering wheel, it is preferable to have at least 60 fps (as recommended by BeamNG), because the game does not calculate force feedback based on the generated frames—only on the base frames.
 
 ## Quick installation
 
-1. Close BeamNG.drive and download the ZIP from the [latest release](https://github.com/ragnarok179/FrameGenNG/releases/latest).
+1. Close BeamNG.drive and download the ZIP from the [latest release](https://github.com/ragnarok179/FrameGenNG/releases/latest). (not the SHA-256).
 2. Extract the `FrameGenNG` folder directly into the BeamNG root folder. (You can find it through Steam: Library → Right-click BeamNG.drive → Manage → Browse local files.)
 3. Open `FrameGenNG Manager.vbs`.
 4. Select **Install**.
@@ -61,7 +62,7 @@ In the event of an issue, the best course of action is to send me the advanced d
 
 Open **Diagnostics** to check your installation, enable advanced logging, reproduce the issue, close BeamNG and select **Export diagnostic bundle**. Review the ZIP in `FrameGenNG\diagnostics\exports` before sharing it, as logs may contain local paths.
 
-## After a BeamNG update
+## After a BeamNG update or file modifications
 
 Close the game and select **Uninstall → Reinstall after BeamNG update**. This rebuilds the interface and HDR integration from the updated game files while keeping your Frame Generation settings. If the manager reports a conflicting DLL, leave the replacement file in place and check for a compatible FrameGenNG release.
 
