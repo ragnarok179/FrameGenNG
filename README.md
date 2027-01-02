@@ -79,3 +79,11 @@ If updating fails, select **Uninstall → Uninstall**.
 FrameGenNG source code and scripts are Copyright (C) 2026 `ragnarok179` and are released under the [GNU General Public License v3.0 or later](LICENSE). Redistributions and derivative works that include FrameGenNG-authored material must preserve the author attribution and original repository link stated in [NOTICE](NOTICE).
 
 FrameGenNG includes a modified GPLv3 build of [OptiScaler](https://github.com/optiscaler/OptiScaler) and an RTX 20/30 compatibility path based on [dlssg_for_sm86](https://github.com/sdli1995/dlssg_for_sm86) by `sdli1995`, including the RTX 20/SM75 adaptation credited upstream to `Coldwood1026`. NVIDIA, Streamline, NGX, and other bundled third-party components remain under their own terms. See [NOTICE](NOTICE) and [Third-party notices](THIRD_PARTY_NOTICES.md).
+
+## ❤️ Support the project ❤️
+
+FrameGenNG is free and open-source. If you enjoy using the mod and would like to support its continued development, maintenance and compatibility with future BeamNG updates, you can support me on [Ko-fi](https://ko-fi.com/ragnarok179).
+
+Donations are entirely optional and greatly appreciated.
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/ragnarok179)
